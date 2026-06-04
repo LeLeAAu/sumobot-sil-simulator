@@ -14,6 +14,9 @@ if exist "venv\Scripts\activate.bat" (
     echo [WARNING] Khong tim thay moi truong venv, se dung Python mac dinh.
 )
 
+:: Thiet lap PYTHONPATH de python tim thay cac module
+set PYTHONPATH=%CD%;%CD%\src\common
+
 :: Chay script
 echo [INFO] Dang khoi chay cross_play.py...
 if exist "venv\Scripts\python.exe" (

@@ -96,6 +96,44 @@ class SumoRenderer:
                 pygame.draw.rect(self.screen, (rc, gc, bc), (bar_x + BAR_W - filled, y, filled, BAR_H))
             pygame.draw.rect(self.screen, (100, 100, 100), (bar_x, y, BAR_W, BAR_H), 1)
 
+    # --- HÀM HELPER: VẼ BAR HAI CHIỀU (RPM, ACTIONS) THẲNG HÀNG ---
+    def _draw_bidirectional_bar(self, label, value, max_val, anchor_x, y, align, gap=155):
+        BAR_W, BAR_H = 120, 10
+        lbl_surf = self.font_info.render(label, True, (80, 80, 80))
+        
+        # Xác định tọa độ hộp Bar
+        if align == "left":
+            self.screen.blit(lbl_surf, (anchor_x, y))
+            bar_x = anchor_x + gap
+        else:
+            self.screen.blit(lbl_surf, (anchor_x - lbl_surf.get_width(), y))
+            bar_x = anchor_x - gap - BAR_W
+
+        # Vẽ nền xám
+        pygame.draw.rect(self.screen, (220, 220, 220), (bar_x, y, BAR_W, BAR_H))
+
+        # Tính toán vạch chia đôi ở giữa
+        mid_x = bar_x + BAR_W // 2
+        val_norm = max(-1.0, min(1.0, value / max_val)) if max_val > 0 else 0.0
+        fill_w = int(val_norm * (BAR_W / 2))
+
+        # Chọn màu sắc: >0 màu xanh dương (50, 150, 250); <0 màu cam (255, 110, 30)
+        bar_color = (50, 150, 250) if val_norm > 0 else (255, 110, 30)
+
+        # Đảo chiều hướng vẽ đối xứng cho ROBOT 2 (bên phải screen)
+        if align != "left":
+            fill_w = -fill_w
+
+        # Vẽ thanh đầy
+        if fill_w > 0:
+            pygame.draw.rect(self.screen, bar_color, (mid_x, y, fill_w, BAR_H))
+        elif fill_w < 0:
+            pygame.draw.rect(self.screen, bar_color, (mid_x + fill_w, y, abs(fill_w), BAR_H))
+
+        # Vẽ viền ngoài và vạch chia đôi ở giữa
+        pygame.draw.rect(self.screen, (100, 100, 100), (bar_x, y, BAR_W, BAR_H), 1)
+        pygame.draw.line(self.screen, (100, 100, 100), (mid_x, y), (mid_x, y + BAR_H), 1)
+
     # ----------------------------------------
 
     def _to_screen(self, x, y):
@@ -165,8 +203,17 @@ class SumoRenderer:
             )
 
         front_mid_world = (world_corners[1] + world_corners[2]) / 2
+        # Tính màu chỉ hướng dựa trên giá trị cảm biến trước d0 (trực quan hóa khoảng cách tới địch)
+        d0_val = getattr(robot, 'd0', 1.0)
+        color_far = (255, 225, 225)   # Trắng hồng nhạt khi ở xa / không thấy gì
+        color_near = (240, 30, 80)    # Đỏ hồng khi ở cực gần
+        line_color = (
+            int(color_near[0] + (color_far[0] - color_near[0]) * d0_val),
+            int(color_near[1] + (color_far[1] - color_near[1]) * d0_val),
+            int(color_near[2] + (color_far[2] - color_near[2]) * d0_val),
+        )
         pygame.draw.line(
-            self.screen, (220, 0, 0), screen_pos,
+            self.screen, line_color, screen_pos,
             self._to_screen(front_mid_world[0], front_mid_world[1]), 3,
         )
 
@@ -178,9 +225,13 @@ class SumoRenderer:
         if not self.show_sensors or observations is None:
             return
 
+        # Tạo surface trong suốt tạm thời để hỗ trợ vẽ độ mờ (Alpha)
+        temp_surf = pygame.Surface((self.screen_w, self.screen_h), pygame.SRCALPHA)
+
         for i, (robot, obs) in enumerate(zip(robots, observations)):
             global_angle_rad = math.radians(robot.angle)
-            start_pos = self._to_screen(robot.x, robot.y)
+            start_x, start_y = robot.x, robot.y
+            start_pos_screen = self._to_screen(start_x, start_y)
 
             sensor_vals = obs[7 : 7 + NUM_SENSORS]
             for j, val in enumerate(sensor_vals):
@@ -189,12 +240,47 @@ class SumoRenderer:
                 
                 fov_rad = math.radians(SENSOR_FOV)
                 d_px = val * SENSOR_MAX_DIST_PX
-                color = (0, 200, 0) if val < 0.99 else (150, 0, 0)
                 
+                # Định nghĩa màu sắc & độ mờ (RGBA) dựa trên trạng thái phát hiện vật cản
+                if val < 0.99:
+                    # Phát hiện đối thủ (Màu đỏ/cam mờ, thu hút chú ý)
+                    cone_color = (255, 70, 70, 25)      # Vùng hình nón mờ (Alpha = 25)
+                    beam_color = (255, 70, 70, 60)      # Các tia chỉ hướng biên (Alpha = 60)
+                    arc_color = (255, 70, 70, 140)      # Điểm chạm phản xạ (Alpha = 140)
+                else:
+                    # Không thấy gì (Màu xanh lá cây/xanh ngọc cực kỳ mờ, dễ nhìn)
+                    cone_color = (0, 200, 100, 8)       # Vùng hình nón siêu mờ (Alpha = 8)
+                    beam_color = (0, 200, 100, 20)      # Các tia chỉ hướng biên (Alpha = 20)
+                    arc_color = (0, 200, 100, 35)
+
+                # 1. Vẽ vùng phủ sóng hình nón (Wedge/Cone) mờ
+                # Lấy các điểm phân bố dọc theo cung tròn ở khoảng cách d_px
+                num_arc_pts = 7
+                arc_points = [start_pos_screen]
+                step = fov_rad / (num_arc_pts - 1)
+                for k in range(num_arc_pts):
+                    offset = -fov_rad/2 + k * step
+                    tx = start_x + math.cos(ray_angle + offset) * d_px
+                    ty = start_y + math.sin(ray_angle + offset) * d_px
+                    arc_points.append(self._to_screen(tx, ty))
+
+                # Vẽ đa giác mờ lên temp_surf
+                pygame.draw.polygon(temp_surf, cone_color, arc_points)
+
+                # 2. Vẽ 3 tia quét chỉ hướng chính (Biên trái, tâm, biên phải)
                 for offset in [-fov_rad/2, 0, fov_rad/2]:
-                    target_x = robot.x + math.cos(ray_angle + offset) * d_px
-                    target_y = robot.y + math.sin(ray_angle + offset) * d_px
-                    pygame.draw.line(self.screen, color, start_pos, self._to_screen(target_x, target_y), 1)
+                    tx = start_x + math.cos(ray_angle + offset) * d_px
+                    ty = start_y + math.sin(ray_angle + offset) * d_px
+                    pygame.draw.line(temp_surf, beam_color, start_pos_screen, self._to_screen(tx, ty), 1)
+
+                # 3. Vẽ điểm tiếp xúc (Impact point) nhỏ khi phát hiện đối thủ
+                if val < 0.99:
+                    target_x = start_x + math.cos(ray_angle) * d_px
+                    target_y = start_y + math.sin(ray_angle) * d_px
+                    pygame.draw.circle(temp_surf, arc_color, self._to_screen(target_x, target_y), 3)
+
+        # Đè surface trong suốt lên màn hình chính
+        self.screen.blit(temp_surf, (0, 0))
 
     def draw_ui(self, robots, observations=None, names=None, archs=None, agents=None):
         if not self.show_ui:
@@ -203,8 +289,8 @@ class SumoRenderer:
         self.ui_y_cursors = [20, 20]
 
         ui_configs = [
-            {"name": "ROBOT 1 (GREEN)", "color": (0, 150, 0)},
-            {"name": "ROBOT 2 (BLUE)", "color": (0, 0, 200)},
+            {"name": "ROBOT 1 (ORANGE)", "color": (210, 110, 30)},
+            {"name": "ROBOT 2 (BLUE)", "color": (30, 120, 210)},
         ]
 
         labels_info = [(0, "Spd"), (1, "Rot"), (6, "IM_Impact")]
@@ -311,6 +397,19 @@ class SumoRenderer:
             self._draw_status_bar(lbl, duty, (60, 100, 200), (120, 180, 255), anchor_x, y, align, gap=155)
             y += 16
 
+            # RPM Left
+            rpm_l = robot.rpm_L
+            max_rpm = robot.motor_cfg.no_load_rpm
+            lbl = f"RPM L: {rpm_l:.0f}"
+            self._draw_bidirectional_bar(lbl, rpm_l, max_rpm, anchor_x, y, align, gap=155)
+            y += 16
+
+            # RPM Right
+            rpm_r = robot.rpm_R
+            lbl = f"RPM R: {rpm_r:.0f}"
+            self._draw_bidirectional_bar(lbl, rpm_r, max_rpm, anchor_x, y, align, gap=155)
+            y += 16
+
             # Heat
             heat = robot.stall_heat
             lbl = f"Heat: {heat * 100:.0f}%"
@@ -352,6 +451,10 @@ class SumoRenderer:
                 mid_x = box_x + BAR_W // 2
                 fill_w = int((val / 1.0) * (BAR_W / 2))
                 bar_color = (0, 180, 0) if val > 0 else (180, 0, 0)
+
+                # Đảo chiều hướng vẽ đối xứng cho ROBOT 2 (bên phải screen)
+                if align != "left":
+                    fill_w = -fill_w
 
                 if fill_w > 0:
                     pygame.draw.rect(self.screen, bar_color, (mid_x, curr_y, fill_w, bar_height))

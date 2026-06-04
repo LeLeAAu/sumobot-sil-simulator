@@ -21,8 +21,8 @@ ARENA_LINE_COLOR = (255, 255, 255)
 # Robot
 ROBOT_SIDE = 0.15  # UTC Rule: 15x15cm
 ROBOT_SIZE_PX = int(ROBOT_SIDE * M_TO_PX)
-ROBOT_COLOR_1 = (0, 255, 0)
-ROBOT_COLOR_2 = (0, 0, 255)
+ROBOT_COLOR_1 = (225, 110, 35)   # Cam đậm hơn
+ROBOT_COLOR_2 = (65, 145, 220)   # Xanh dương đậm hơn
 
 # ============================================================
 # Motor Configuration (DC Motor + Worm Gear)

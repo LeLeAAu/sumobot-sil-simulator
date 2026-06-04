@@ -524,7 +524,9 @@ class FSMAgent:
             
             is_pushed_to_edge = (self.current_state == RobotState.ATK_STRIKE) and \
                                 (rr_hit or rl_hit) and \
-                                not (fr_hit or fl_hit)
+                                not (fr_hit or fl_hit) and \
+                                (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and \
+                                (data.dist[2] < self.STRIKE_DIST)
 
             if is_pushed_to_edge:
                 # KHÔNG LÀM GÌ CẢ Ở ĐÂY. 
@@ -726,9 +728,11 @@ class FSMAgent:
         # ---------------------------------------------------------
         REAR_SAFE_TIMEOUT = 150
 
-        # Đọc trực tiếp cảm biến line sau để phản ứng 0ms. 
-        # Python SumoEnv: [0]=RR, [3]=RL. Trắng > 0.5
-        rear_on_edge = (data.line[0] > 0.5) or (data.line[3] > 0.5)
+        # Đọc cảm biến line sau kết hợp điều kiện góc chính diện VÀ khoảng cách d0 nằm trong STRIKE_DIST
+        # Python SumoEnv: [0]=RR, [3]=RL. Trắng > 0.5. C++ dist[0] maps to Python dist[2]
+        rear_on_edge = ((data.line[0] > 0.5) or (data.line[3] > 0.5)) and \
+                       (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and \
+                       (data.dist[2] < self.STRIKE_DIST)
 
         if rear_on_edge:
             self.edge_anchor_active = True

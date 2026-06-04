@@ -38,7 +38,7 @@ from src.env.robot import SumoRobot
 
 
 class SumoEnv:
-    def __init__(self, render_mode=False, render_vectors=False,
+    def __init__(self, render_mode=False, render_vectors=True,
                  r1_motor_cfg=None, r2_motor_cfg=None,
                  r1_driver_cfg=None, r2_driver_cfg=None,
                  r1_battery_cfg=None, r2_battery_cfg=None):
@@ -540,6 +540,8 @@ class SumoEnv:
         state_list.extend(imu_readings)    # 5 IMU sensors
         state_list.extend(sensor_readings) # Thêm mảng sensor
         state_list.extend(edge_readings)   # 4 edge sensors
+
+        viewer.d0 = sensor_readings[2]
 
         return np.array(state_list, dtype=np.float32)
 

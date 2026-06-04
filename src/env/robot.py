@@ -128,6 +128,11 @@ class SumoRobot:
         self.duty_cycle       = 0.0   # Duty cycle hiện tại (0.0–1.0)
         self.driver_cutoff    = False  # True nếu driver đang cắt (UVLO/OVLO)
         
+        # Telemetry RPM và cảm biến trước d0
+        self.rpm_L = 0.0
+        self.rpm_R = 0.0
+        self.d0 = 1.0
+
         # Current state
         self.i_L = 0.0
         self.i_R = 0.0
@@ -328,6 +333,11 @@ class SumoRobot:
         # Deadband
         if abs(l_raw) < MOTOR_DEADBAND: l_raw = 0.0
         if abs(r_raw) < MOTOR_DEADBAND: r_raw = 0.0
+
+        # Cập nhật RPM từ lệnh điều khiển của code (Setpoints)
+        # l_raw điều khiển bánh Phải, r_raw điều khiển bánh Trái
+        self.rpm_L = r_raw * self.motor_cfg.no_load_rpm
+        self.rpm_R = l_raw * self.motor_cfg.no_load_rpm
 
         # Duty cycle (0–255)
         drv = self.driver_cfg

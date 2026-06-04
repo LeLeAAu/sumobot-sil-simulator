@@ -49,7 +49,7 @@ MAX_STEPS = 1000
 # --- ROBOT STATS / WEIGHT CLASSES CONFIG ---
 # ==========================================
 ROBOT_1_STATS = {
-    "mass": 1.32,
+    "mass": 1.33,
     "width_scale": 0.975,
     "friction": 0.003,
     "lateral_friction": 0.85,
