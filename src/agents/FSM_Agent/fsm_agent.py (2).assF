@@ -1,0 +1,104 @@
+import random
+import numpy as np
+from src.env.config import AI_HZ
+
+class FSMAgent:
+    def __init__(self):
+        # ---- Timing ----
+        self.DT_MS = 1000.0 / AI_HZ 
+        self.current_time = 0
+        
+        # ---- Stupid Ass Modifiers ----
+        self.POWER_NERF = 0.25       # Phế 75% sức mạnh (MAX_RPM * 25%)
+        self.derp_timer = 0
+        self.derp_interval = 0
+        
+        # ---- Opening Strategy (Lao lên tâm ván đấu) ----
+        self.is_opening = True
+        self.OPENING_DURATION_MS = 1000.0 
+        
+        # ---- Edge Avoidance ----
+        self.is_panicking = False
+        self.panic_timer = 0
+        
+        # ---- Lock Dead State (Khóa chết tại chỗ) ----
+        self.is_locked_dead = False  
+        
+        # ---- Current Actions ----
+        self.current_thrust = 0.0
+        self.current_pivot = 0.0
+
+    def reset(self):
+        """Gọi trước mỗi ván mới để tải lại trạng thái"""
+        self.__init__()
+
+    def select_action(self, observation):
+        self.current_time += self.DT_MS
+        
+        # 1. Trích xuất cảm biến lề (TCRT5000 Edge)
+        line_sensors = [float(observation[12 + k]) for k in range(4)]
+        front_edge = (line_sensors[1] > 0.5) or (line_sensors[2] > 0.5)
+        rear_edge = (line_sensors[0] > 0.5) or (line_sensors[3] > 0.5)
+        edge_detected = front_edge or rear_edge
+        
+        # 2. Trích xuất cảm biến khoảng cách ToF chính diện (Index 9)
+        tof_front = float(observation[9])
+        
+        # KÍCH HOẠT KHÓA CHẾT: Nếu d0 < 20cm, bật cờ khóa vĩnh viễn luôn
+        if tof_front < 0.25:
+            self.is_locked_dead = True
+        
+        # 3. ƯU TIÊN CAO NHẤT: Xử lý kịch bản hoảng loạn né viền khi chạm lề
+        # (Giữ góc pivot lớn khi panic để đít xe văng dứt khoát vào trong, thoát hiểm lẹ)
+        if edge_detected and not self.is_panicking:
+            self.is_panicking = True
+            self.is_opening = False 
+            self.panic_timer = self.current_time
+            
+            if front_edge:
+                self.current_thrust = -1.0
+                self.current_pivot = random.choice([-0.8, 0.8])
+            elif rear_edge:
+                self.current_thrust = 1.0
+                self.current_pivot = random.choice([-0.6, 0.6])
+            
+        # 4. Kịch bản thoát hoảng loạn (Giữ nút xử lý trong 400ms)
+        elif self.is_panicking:
+            if self.current_time - self.panic_timer > 400:
+                self.is_panicking = False
+                self.derp_timer = self.current_time 
+
+        # 5. KỊCH BẢN KHÓA CHẾT LUÔN: Đứng yên chịu trận hoàn toàn
+        elif self.is_locked_dead:
+            self.is_opening = False
+            self.current_thrust = 0.0
+            self.current_pivot = 0.0
+
+        # 6. KỊCH BẢN MỞ MÀN: Lao thẳng lên tâm khi mới vào trận
+        elif self.is_opening:
+            if self.current_time <= self.OPENING_DURATION_MS:
+                self.current_thrust = 1.0
+                self.current_pivot = 0.0
+            else:
+                self.is_opening = False
+                self.derp_timer = self.current_time
+                self.derp_interval = 0 
+        
+        # 7. Kịch bản đi dạo ngớ ngẩn (Đã ép: Phóng thẳng gắt, cực ít xoay)
+        else:
+            if self.current_time - self.derp_timer > self.derp_interval:
+                self.derp_timer = self.current_time
+                # Kéo dài thời gian đi thẳng của mỗi nhịp ngẫu nhiên (từ 500ms đến 1500ms) để xe phóng được quãng đường dài hơn
+                self.derp_interval = random.uniform(500, 1500)
+                
+                # Ép ga lớn: Chỉ tiến cực mạnh (0.8 -> 1.0) hoặc lùi cực mạnh (-1.0 -> -0.8)
+                self.current_thrust = random.choice([random.uniform(0.8, 1.0), random.uniform(-1.0, -0.8)])
+                
+                # Gần như khóa thẳng lái: Chỉ nhích góc siêu nhỏ để đổi hướng nhẹ (-0.05 -> 0.05)
+                self.current_pivot = random.uniform(-0.05, 0.05)
+                
+        # 8. Output Conversion (Nerfed by 75%)
+        final_thrust = self.current_thrust * self.POWER_NERF
+        final_pivot = self.current_pivot * self.POWER_NERF
+        
+        return [final_thrust, final_pivot]

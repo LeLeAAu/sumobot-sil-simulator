@@ -1,0 +1,91 @@
+import random
+import numpy as np
+from src.env.config import AI_HZ
+
+class FSMAgent:
+    def __init__(self):
+        # ---- Timing ----
+        self.DT_MS = 1000.0 / AI_HZ 
+        self.current_time = 0
+        
+        # ---- Stupid Ass Modifiers ----
+        self.POWER_NERF = 0.25       # Phế 75% sức mạnh (MAX_RPM * 25%)
+        self.derp_timer = 0
+        self.derp_interval = 0
+        
+        # ---- Opening Strategy (Lao lên tâm ván đấu) ----
+        self.is_opening = True
+        # Chạy thẳng lên phía trước trong 1000ms (1 giây) ngay khi bắt đầu ván
+        self.OPENING_DURATION_MS = 1000.0 
+        
+        # ---- Edge Avoidance ----
+        self.is_panicking = False
+        self.panic_timer = 0
+        
+        # ---- Current Actions ----
+        self.current_thrust = 0.0
+        self.current_pivot = 0.0
+
+    def reset(self):
+        """Gọi trước mỗi ván mới để tải lại trạng thái mở màn"""
+        self.__init__()
+
+    def select_action(self, observation):
+        self.current_time += self.DT_MS
+        
+        # 1. Trích xuất cảm biến lề (TCRT5000 Edge)
+        # Mảng 4 góc: [0]:RR (Sau Phải), [1]:FR (Trước Phải), [2]:FL (Trước Trái), [3]:RL (Sau Trái)
+        line_sensors = [float(observation[12 + k]) for k in range(4)]
+        
+        front_edge = (line_sensors[1] > 0.5) or (line_sensors[2] > 0.5)
+        rear_edge = (line_sensors[0] > 0.5) or (line_sensors[3] > 0.5)
+        edge_detected = front_edge or rear_edge
+        
+        # 2. ƯU TIÊN CAO NHẤT: Xử lý kịch bản thấy vạch thì hoảng loạn né viền
+        if edge_detected and not self.is_panicking:
+            self.is_panicking = True
+            self.is_opening = False # Nếu chạm vạch thì hủy ngay chế độ mở màn
+            self.panic_timer = self.current_time
+            
+            if front_edge:
+                self.current_thrust = -1.0
+                self.current_pivot = random.choice([-0.7, 0.7])
+            elif rear_edge:
+                self.current_thrust = 1.0
+                self.current_pivot = random.choice([-0.5, 0.5])
+            
+        # 3. Kịch bản thoát hoảng loạn (Giữ nút xử lý trong 400ms)
+        if self.is_panicking:
+            if self.current_time - self.panic_timer > 400:
+                self.is_panicking = False
+                self.derp_timer = self.current_time # Kích hoạt lại mode đi dạo
+                
+        # 4. KỊCH BẢN MỞ MÀN: Lao thẳng lên tâm khi mới vào trận (Chưa panic và đang ở trạng thái opening)
+        elif self.is_opening:
+            if self.current_time <= self.OPENING_DURATION_MS:
+                # Ga hết lực tiến thẳng (thrust = 1.0), không bẻ lái (pivot = 0.0)
+                # Lưu ý: Do Robot 2 sinh ra ở góc 180 độ (hướng sang trái), thrust = 1.0 nghĩa là lao thẳng về tâm sàn đấu
+                self.current_thrust = 1.0
+                self.current_pivot = 0.0
+            else:
+                # Hết 1 giây mở màn, tắt trạng thái này đi để chuyển sang mode ngáo ngơ
+                self.is_opening = False
+                self.derp_timer = self.current_time
+                self.derp_interval = 0 # Ép bốc hành động ngáo ngay lập tức ở step sau
+        
+        # 5. Kịch bản đi dạo ngớ ngẩn (Chỉ chạy khi không panic và đã qua giai đoạn opening)
+        else:
+            if self.current_time - self.derp_timer > self.derp_interval:
+                self.derp_timer = self.current_time
+                self.derp_interval = random.uniform(300, 1000)
+                
+                # Ưu tiên đi thẳng/lùi dứt khoát
+                self.current_thrust = random.choice([random.uniform(0.5, 1.0), random.uniform(-1.0, -0.5)])
+                # Tiết chế tốc độ xoay xe
+                self.current_pivot = random.uniform(-0.3, 0.3)
+                
+        # 6. Output Conversion (Nerfed by 75%)
+        final_thrust = self.current_thrust * self.POWER_NERF
+        final_pivot = self.current_pivot * self.POWER_NERF
+        
+        return [final_thrust, final_pivot]

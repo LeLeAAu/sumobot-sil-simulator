@@ -1,0 +1,102 @@
+def get_reward(env, info, done, state_vec, is_collision):
+    # ==========================================
+    # 1. KẾT QUẢ TRẬN ĐẤU (TERMINAL REWARDS)
+    # ==========================================
+    if done:
+        winner = info.get("winner")
+        steps = info.get("steps", 1000)
+        max_steps = 1000.0
+        
+        time_ratio = min(1.0, steps / max_steps)
+        
+        if winner == 1:
+            return 150.0 + 250.0 * (1.0 - time_ratio)
+        if winner == 2:
+            return -170.0 - 200.0 * time_ratio
+        return -400.0
+
+    r = 0.0
+
+    # ==========================================
+    # 2. BÓC TÁCH STATE VECTOR CƠ BẢN
+    # ==========================================
+    v_fwd = state_vec[0]
+    omega = abs(state_vec[1])
+    
+    tof_front = state_vec[9] 
+    sees_opponent = min(state_vec[7:12]) < 1.0 
+    
+    edge_sensors = state_vec[12:16]
+    near_edge = sum(edge_sensors) > 0 
+
+    # ==========================================
+    # 3. LOGIC DI CHUYỂN & TÌM KIẾM
+    # ==========================================
+    # Vẫn giữ thưởng tiếp cận mục tiêu để bot không đứng im
+    if v_fwd > 0.2 and tof_front < 0.8:
+        r += 0.03 * v_fwd * (1.0 - tof_front)
+
+    # [FIXED] Đã gỡ bỏ hình phạt xoay khi mất dấu. 
+    # Mở khóa khả năng tự do quay đầu quét radar.
+
+    # [FIXED] Tăng nhẹ hình phạt mù lòa để ép nó phải đi tìm
+    if not sees_opponent:
+        r -= 0.03
+
+    if tof_front < 1.0 and omega < 0.3:
+        r += 0.04 * (1.0 - tof_front) 
+
+    # ==========================================
+    # 4. TRỌNG TÂM STAGE 2: KHAI THÁC GÓC YẾU & ĐẨY LÙI
+    # ==========================================
+    if is_collision:
+        self_dot = info.get("r1_dot", 0.0)
+        opp_dot_raw = info.get("r2_dot", 0.0)
+        opp_dot = abs(opp_dot_raw)
+
+        # 4.1. THƯỞNG TẤN CÔNG GÓC YẾU (Sườn hoặc 45 độ)
+        if self_dot > 0.5:
+            # Góc 90 độ -> Đâm sườn hoàn hảo
+            if opp_dot < 0.3:
+                r += 0.05  
+            # Góc chéo (~37 độ đến 72 độ)
+            elif 0.3 <= opp_dot < 0.8:
+                r += 0.03
+
+        # 4.2. THƯỞNG ĐẨY LÙI THỰC TẾ
+        r2_dist = info.get("r2_dist")
+        r2_dist_prev = info.get("r2_dist_prev")
+        if r2_dist is not None and r2_dist_prev is not None:
+            delta_dist_px = r2_dist - r2_dist_prev
+            
+            if delta_dist_px > 2.0:
+                delta_dist_m = delta_dist_px / 387.0
+                r += 10.0 * delta_dist_m
+
+    # ==========================================
+    # 5. SINH TỒN (EDGE AVOIDANCE)
+    # ==========================================
+    if near_edge:
+        front_edge = (edge_sensors[1] > 0.5) or (edge_sensors[2] > 0.5)
+        rear_edge = (edge_sensors[0] > 0.5) or (edge_sensors[3] > 0.5)
+
+        if (front_edge and v_fwd > 0.0) or (rear_edge and v_fwd < 0.0):
+            r -= 0.15
+
+    # ==========================================
+    # 6. CHIẾN THUẬT KIỂM SOÁT KHÔNG GIAN
+    # ==========================================
+    r1_dist = info.get("r1_dist")
+    if r1_dist is not None:
+        r_inner_px = 184.0 
+        dist_norm = min(1.0, r1_dist / r_inner_px)
+        
+        # [FIXED] Tịch thu điểm danh dự nếu đứng giữa sân mà không chịu nhìn mặt địch
+        if sees_opponent:
+            r += 0.005 * (1.0 - dist_norm)
+    # Trong rewards.py:
+    rpm_thresh = 30.0 / 260.0
+    # Nếu AI ra lệnh lớn hơn 0 nhưng lại nhỏ hơn ngưỡng 30 RPM -> Phạt nhẹ vì làm nóng máy phí năng lượng
+    if 0.0 < abs(state_vec[0]) < rpm_thresh:
+        r -= 0.01        
+    return float(r)

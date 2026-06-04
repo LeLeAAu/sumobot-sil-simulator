@@ -1,0 +1,211 @@
+import numpy as np
+
+class RobotState:
+    EDGE_DEF = 1  # Né vạch (Phản xạ sinh tồn)
+    LOCK     = 2  # Khóa mục tiêu / Xoay tìm địch
+    ATK      = 3  # Húc (Khô máu)
+
+class LimitedFSMAgent:
+    def __init__(self):
+        self.current_state = RobotState.LOCK
+        
+        # Đã tháo phong ấn RPM. Động cơ sẽ nhận tín hiệu toàn dải [-1.0, 1.0]
+        self.CONF_ENY = 79.0    # Ngưỡng nhìn thấy địch (cm)
+        self.STRIKE_DIST = 45.0 # Ngưỡng cự ly húc (cm)
+        
+    def reset(self):
+        self.__init__()
+
+    def select_action(self, observation):
+        # 1. ĐỌC CẢM BIẾN
+        # Cảm biến ToF: [R, FR, F, FL, L] -> Index 7 tới 11 (nhân 80 để ra cm)
+        dist_r  = float(observation[7]) * 80.0
+        dist_fr = float(observation[8]) * 80.0
+        dist_f  = float(observation[9]) * 80.0
+        dist_fl = float(observation[10]) * 80.0
+        dist_l  = float(observation[11]) * 80.0
+        
+        # Cảm biến TCRT (lề): [RR, FR, FL, RL] -> Index 12 tới 15
+        edge_sensors = [float(observation[12 + k]) for k in range(4)]
+        edge_detected = any(v > 0.5 for v in edge_sensors)
+
+        # 2. CHUYỂN ĐỔI TRẠNG THÁI (STATE MACHINE LOGIC)
+        # Bất chấp mọi thứ, thấy vạch trắng là phải lùi
+        if edge_detected:
+            self.current_state = RobotState.EDGE_DEF
+        # Địch lọt vào chính diện ở cự ly húc
+        elif dist_f < self.STRIKE_DIST:
+            self.current_state = RobotState.ATK
+        # Trạng thái mặc định: Tìm và đưa địch vào tầm ngắm
+        else:
+            self.current_state = RobotState.LOCK
+
+        # 3. THỰC THI CHUYỂN ĐỘNG (100% THUẦN TÚY)
+        thrust, pivot = 0.0, 0.0
+        
+        if self.current_state == RobotState.EDGE_DEF:
+            # Lùi kịch ga (Full Reverse) và bẻ lái gắt để thoát góc
+            thrust = -1.0
+            pivot = -1.0
+            
+        elif self.current_state == RobotState.ATK:
+            # Bơm 100% công suất lao thẳng, không khoan nhượng
+            thrust = 1.0
+            pivot = 0.0
+            
+        elif self.current_state == RobotState.LOCK:
+            # Tìm xem bên hông nào thấy địch gần hơn để bẻ lái
+            min_left = min(dist_fl, dist_l)
+            min_right = min(dist_fr, dist_r)
+            
+            # Pivot dương (+) là rẽ Trái, âm (-) là rẽ Phải
+            if min_left < min_right and min_left < self.CONF_ENY:
+                thrust = 0.6    # Vừa bẻ lái vừa rồ ga tiến tới (Aggressive homing)
+                pivot = 1.0     # Vả lái kịch sang trái
+            elif min_right < min_left and min_right < self.CONF_ENY:
+                thrust = 0.6
+                pivot = -1.0    # Vả lái kịch sang phải
+            else:
+                # Mù hoàn toàn -> Pivot tại chỗ với tốc độ tối đa để quét 360 độ
+                thrust = 0.0
+                pivot = 1.0
+        
+        # Trả thẳng dữ liệu gốc xuống môi trường, không qua bộ lọc hay nerf
+        return [thrust, pivot]def get_reward(env, info, done, state_vec, is_collision):
+    # ==========================================
+    # 1. KẾT QUẢ TRẬN ĐẤU (TERMINAL REWARDS)
+    # ==========================================
+    if done:
+        winner = info.get("winner")
+        steps = info.get("steps", 1000)
+        max_steps = 1000.0
+        
+        time_ratio = min(1.0, steps / max_steps)
+        
+        if winner == 1:
+            return 150.0 + 250.0 * (1.0 - time_ratio)
+        if winner == 2:
+            return -170.0 - 200.0 * (1.1 - time_ratio)
+        return -200.0
+
+    r = 0.0
+
+    # ==========================================
+    # 2. BÓC TÁCH STATE VECTOR
+    # ==========================================
+    v_fwd = state_vec[0]
+    omega = abs(state_vec[1])
+    
+    imu_accel_y = abs(state_vec[3]) 
+    
+    tof_front = state_vec[9] 
+    sees_opponent = min(state_vec[7:12]) < 1.0 
+    
+    edge_sensors = state_vec[12:16]
+    near_edge = sum(edge_sensors) > 0 
+
+    # ==========================================
+    # 3. LOGIC DI CHUYỂN & BÁM ĐUỔI
+    # ==========================================
+    if v_fwd > 0.2 and tof_front < 0.8:
+        r += 0.03 * v_fwd * (1.0 - tof_front)
+
+    if omega > 0.5 and v_fwd < 0.2 and not sees_opponent:
+        r -= 0.08 * omega
+
+    if not sees_opponent:
+        r -= 0.01
+
+    if tof_front < 1.0 and omega < 0.3:
+        r += 0.04 * (1.0 - tof_front)
+
+    # ==========================================
+    # 4. GIAO TRANH, PHÒNG THỦ & ĐẨY LÙI
+    # ==========================================
+    if is_collision:
+        # Xử lý chấn động văng ngang (T-Bone)
+        if imu_accel_y > 0.2:
+            r -= min(0.3, 0.2 * imu_accel_y)
+            
+        r2_dist = info.get("r2_dist")
+        r2_dist_prev = info.get("r2_dist_prev")
+        if r2_dist is not None and r2_dist_prev is not None:
+            delta_dist_px = r2_dist - r2_dist_prev
+            
+            # Khuyến khích cày ủi thực tế (Đã scale xuống 5.0 để balance với phạt phần cứng)
+            if delta_dist_px > 2.0:
+                delta_dist_m = delta_dist_px / 387.0
+                r += 5.0 * delta_dist_m
+
+        self_dot = info.get("r1_dot", 0.0)
+        opp_dot_raw = info.get("r2_dot", 0.0)
+
+        # PHẠT BỊ ĐÂM GÓC YẾU (Bắt buộc phải lách góc vì FSM giờ biết lao thẳng)
+        if opp_dot_raw > 0.3:
+            if self_dot < -0.3:
+                r -= 0.10
+            elif self_dot < 0.3:
+                r -= 0.05
+
+        # THƯỞNG TẤN CÔNG GÓC YẾU
+        opp_dot = abs(opp_dot_raw)
+        if self_dot > 0.5:
+            if opp_dot < 0.3:
+                r += 0.03  
+            elif 0.3 <= opp_dot < 0.8:
+                r += 0.01
+
+    # ==========================================
+    # 5. SINH TỒN (EDGE AVOIDANCE)
+    # ==========================================
+    if near_edge:
+        front_edge = (edge_sensors[1] > 0.5) or (edge_sensors[2] > 0.5)
+        rear_edge = (edge_sensors[0] > 0.5) or (edge_sensors[3] > 0.5)
+
+        if (front_edge and v_fwd > 0.0) or (rear_edge and v_fwd < 0.0):
+            r -= 0.15
+
+    # ==========================================
+    # 6. KIỂM SOÁT ĐỘNG CƠ CƠ ĐIỆN TỬ (TRỌNG TÂM MỚI)
+    # ==========================================
+    # 6.1 Phạt quá nhiệt (Stall Heat Penalty)
+    # Rất quan trọng khi đối đầu FSM mạnh. Nếu 2 xe húc nhau không ai nhường ai,
+    # dòng điện tăng vọt, nhiệt tích tụ. Phải học cách rút lui hoặc lách góc thay vì đè chết ga.
+    stall_heat = info.get("r1_stall_heat", 0.0)
+    if stall_heat > 0.85:
+        current_dot = info.get("r1_dot", 0.0)
+        is_doing_useful_work = (current_dot >= 0.5) and is_collision
+        
+        if not is_doing_useful_work:
+            r -= 0.03
+
+    # 6.2 Phạt trượt lốp (Kìm hãm gia tốc đột ngột)
+    if info.get("r1_slipping", False):
+        r -= 0.01
+
+    # 6.3 Phạt giật cục (Action Smoothing) bảo vệ mạch cầu H BTS7960 khỏi dòng tự cảm back-EMF
+    action = info.get("r1_action")
+    action_prev = info.get("r1_action_prev")
+    if action is not None and action_prev is not None:
+        delta_throttle = abs(action[0] - action_prev[0])
+        r -= 0.002 * delta_throttle
+
+    # ==========================================
+    # 7. HIỆU ỨNG MẶT NÊM (PITCH ANGLE)
+    # ==========================================
+    # Khi 2 bên lao vào nhau ở tốc độ cao (nhất là Stage 6), hiện tượng nhấc đầu sẽ xảy ra.
+    if info.get("r1_lifted_front", False):
+        r -= 0.2
+    elif info.get("r1_lifted_rear", False):
+        r += 0.05 
+    
+    # ==========================================
+    # 8. KIỂM SOÁT KHÔNG GIAN SÀN ĐẤU
+    # ==========================================
+    r1_dist = info.get("r1_dist")
+    if r1_dist is not None:
+        r_inner_px = 184.0 
+        dist_norm = min(1.0, r1_dist / r_inner_px)
+        r += 0.005 * (1.0 - dist_norm)
+        
+    return float(r)

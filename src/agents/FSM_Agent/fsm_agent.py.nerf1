@@ -1,0 +1,77 @@
+import numpy as np
+
+class RobotState:
+    EDGE_DEF = 1  # Né vạch
+    LOCK     = 2  # Khóa mục tiêu / Quét tìm
+    ATK      = 3  # Húc
+
+class LimitedFSMAgent:
+    def __init__(self):
+        self.current_state = RobotState.LOCK
+        self.POWER_NERF = 0.25  # Phế 75% sức mạnh (chỉ còn 25% công lực)
+        self.CONF_ENY = 79.0    # Ngưỡng nhìn thấy địch (cm)
+        self.STRIKE_DIST = 45.0 # Ngưỡng cự ly húc (cm)
+        
+    def reset(self):
+        self.__init__()
+
+    def select_action(self, observation):
+        # 1. ĐỌC CẢM BIẾN (Tối giản hóa)
+        # Cảm biến khoảng cách ToF: [R, FR, F, FL, L] -> Index 7 tới 11 (nhân 80 để ra cm)
+        dist_r  = float(observation[7]) * 80.0
+        dist_fr = float(observation[8]) * 80.0
+        dist_f  = float(observation[9]) * 80.0
+        dist_fl = float(observation[10]) * 80.0
+        dist_l  = float(observation[11]) * 80.0
+        
+        # Cảm biến vạch trắng: [RR, FR, FL, RL] -> Index 12 tới 15
+        edge_sensors = [float(observation[12 + k]) for k in range(4)]
+        edge_detected = any(v > 0.5 for v in edge_sensors)
+
+        # 2. CHUYỂN ĐỔI TRẠNG THÁI (FSM TRANSITIONS)
+        # Phản xạ vô điều kiện: Thấy vạch là bỏ hết để né
+        if edge_detected:
+            self.current_state = RobotState.EDGE_DEF
+        # Nếu địch ở ngay trước mặt trong tầm cự ly gần -> Khô máu
+        elif dist_f < self.STRIKE_DIST:
+            self.current_state = RobotState.ATK
+        # Còn lại: Địch ở xa, địch ở hai bên hông, hoặc mù hoàn toàn -> Khóa mục tiêu / Xoay tìm
+        else:
+            self.current_state = RobotState.LOCK
+
+        # 3. THỰC THI TRẠNG THÁI (STATE EXECUTION)
+        thrust, pivot = 0.0, 0.0
+        
+        if self.current_state == RobotState.EDGE_DEF:
+            # Lùi kịch kim và văng đuôi bẻ góc
+            thrust = -1.0
+            pivot = -1.0
+            
+        elif self.current_state == RobotState.ATK:
+            # Địch ở chính diện, bơm max ga lao thẳng
+            thrust = 1.0
+            pivot = 0.0
+            
+        elif self.current_state == RobotState.LOCK:
+            # Tìm xem bên hông nào thấy địch rõ hơn để bẻ lái về bên đó
+            min_left = min(dist_fl, dist_l)
+            min_right = min(dist_fr, dist_r)
+            
+            # SumoEnv: Pivot dương (+) là xoay Trái, âm (-) là xoay Phải
+            if min_left < min_right and min_left < self.CONF_ENY:
+                thrust = 0.3    # Nhích nhẹ tới
+                pivot = 1.0     # Bẻ lái kịch sang trái để đưa địch vào chính diện
+            elif min_right < min_left and min_right < self.CONF_ENY:
+                thrust = 0.3
+                pivot = -1.0    # Bẻ lái kịch sang phải
+            else:
+                # Mù hoàn toàn -> Đứng tại chỗ quay mòng mòng (như State SEARCH cũ)
+                thrust = 0.0
+                pivot = 1.0
+
+        # 4. ÁP DỤNG HÌNH PHẠT NERF 75%
+        # Đầu ra tối đa chỉ còn dao động trong khoảng [-0.25, 0.25]
+        final_thrust = thrust * self.POWER_NERF
+        final_pivot = pivot * self.POWER_NERF
+        
+        return [final_thrust, final_pivot]
