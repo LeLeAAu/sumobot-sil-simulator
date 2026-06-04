@@ -16,7 +16,11 @@ if exist "venv\Scripts\activate.bat" (
 
 :: Chay script
 echo [INFO] Dang khoi chay cross_play.py...
-python src\common\cross_play.py
+if exist "venv\Scripts\python.exe" (
+    venv\Scripts\python.exe src\common\cross_play.py
+) else (
+    python src\common\cross_play.py
+)
 
 :: Tam dung de xem loi (neu co) khi chuong trinh tat
 pause

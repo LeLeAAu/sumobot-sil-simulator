@@ -17,7 +17,11 @@ if exist "venv\Scripts\activate.bat" (
 :: Chay MLflow UI
 echo [INFO] Dang khoi chay MLflow UI...
 echo [INFO] Truy cap URL: http://localhost:5000 khi may chu khoi dong xong.
-mlflow ui
+if exist "venv\Scripts\mlflow.exe" (
+    venv\Scripts\mlflow.exe ui
+) else (
+    mlflow ui
+)
 
 :: Tam dung de xem loi khi chuong trinh tat
 pause

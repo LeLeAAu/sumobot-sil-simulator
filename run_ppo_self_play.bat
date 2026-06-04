@@ -19,7 +19,11 @@ set PYTHONPATH=%CD%;%CD%\src\common
 
 :: Chay script trainer self-play
 echo [INFO] Dang khoi chay trainer_self_play.py...
-python src\agents\PPO\trainer_self_play.py
+if exist "venv\Scripts\python.exe" (
+    venv\Scripts\python.exe src\agents\PPO\trainer_self_play.py
+) else (
+    python src\agents\PPO\trainer_self_play.py
+)
 
 :: Tam dung de xem loi khi chuong trinh tat
 pause
