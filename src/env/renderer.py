@@ -207,7 +207,7 @@ class SumoRenderer:
             {"name": "ROBOT 2 (BLUE)", "color": (0, 0, 200)},
         ]
 
-        labels_info = [(0, "V"), (1, "ω"), (6, "IM_Impact")]
+        labels_info = [(0, "Spd"), (1, "Rot"), (6, "IM_Impact")]
         
         idx = 7
         TOF_INDICES = set()
@@ -323,7 +323,7 @@ class SumoRenderer:
         if not self.show_ui or actions is None:
             return
 
-        labels = ["LINEAR", "ANGULAR"]
+        labels = ["THROTTLE", "STEER"]
         BAR_W = 120 
         GAP = 155 # Tái sử dụng khoảng cách chuẩn
 
