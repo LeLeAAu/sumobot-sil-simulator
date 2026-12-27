@@ -1,34 +1,49 @@
 """
 ==============================================================================
-CHÚ Ý VỀ HỆ TRỤC TỌA ĐỘ VÀ ÁNH XẠ (MAPPING) TỪ MÔ PHỎNG SANG FSM C++
-1. Hướng quay (Kinematics): 
-   - Pygame/SumoEnv: CCW (+) là rẽ Trái, CW (-) là rẽ Phải.
-   - Do SumoEnv nhận nhầm Right-PWM thành Left-PWM, `_convert_pwm_to_action` 
-     đã đảo công thức Pivot (Positive = Rẽ Trái) để bù trừ lỗi này.
+PYTHON SIL PORT CỦA FIRMWARE C++: Non-magnetic-Sumobot-V2
+Đồng bộ 1-1 từ:
+  - main/Config.h & main/config.cpp
+  - main/SensorTask.cpp (Core 0: Median/Spike filter, EMA v_e, Intercept Flank,
+                         TCRT 20ms hold, IMU impact jolt, leaky integrator imu_v_x)
+  - main/MotorControl.cpp (12ms H-bridge deadtime, 15ms Kickstart bypass ramp,
+                           smartRamp traction control 3 PWM/ms)
+  - main/FSMTask.cpp (Core 1: Global Safety, Kamikaze 5x, Anchor Brake,
+                      First Flank, Matador Edge Avoid, Anti-Lift tự cứu vạch,
+                      Rear/Side Guard, Lock, Strike, Stalemate/Super/Ultra Brake,
+                      Delay Rush, Lift, Recover, Search, Last Stand)
 
-2. Cảm biến lề (TCRT5000 Edge):
-   - SumoEnv trả về mảng 4 góc: [RR, FR, FL, RL].
-   - FSMAgent phải map tay vào các biến `rr, fr, fl, rl` cho khớp với logic C++.
-
-3. Cảm biến khoảng cách (Distance):
-   - C++ FSM dùng `dist[3]`: [0: Trái, 1: Giữa, 2: Phải].
-   - SumoEnv trả về 5 tia: [R(-90), FR(-45), F(0), FL(+45), L(+90)].
-   - Đã được xử lý ở `_run_sensor_task` để đồng bộ với góc độ âm/dương của C++:
-     (Âm = Trái, Dương = Phải).
+ÁNH XẠ TỌA ĐỘ & CẢM BIẾN TỪ SumoEnv (OBS_SIZE = 16) SANG C++ SystemData:
+  - obs[0]     : v_fwd (normalized -1..1)
+  - obs[1]     : omega (normalized rad/physics_tick)
+  - obs[2..3]  : accel_x, accel_y (normalized, MAX_ACCEL_OBS = 10G -> *10.0 = G)
+  - obs[4..5]  : pitch, roll (normalized -1..1 -> *90.0 = độ)
+  - obs[6]     : env impact flag
+  - obs[7..11] : 5 ToF [R(-90), FR(-45), F(0), FL(+45), L(+90)] (0..1, 1.0=mù)
+                 -> Map sang thứ tự C++ dist[5] (mm, 8190=mù):
+                    dist[0]=F(obs[9]), dist[1]=FL(obs[10]), dist[2]=FR(obs[8]),
+                    dist[3]=L(obs[11]), dist[4]=R(obs[7])
+  - obs[12..15]: 4 TCRT [RR, FR, FL, RL] (1.0=trắng, 0.0=đen)
+                 -> Map sang thứ tự C++ line[4] (0=trắng <= TCRT_EDGE_TH, 4095=đen):
+                    line[0]=FL(obs[14]), line[1]=FR(obs[13]),
+                    line[2]=BL(obs[15]), line[3]=BR(obs[12])
+  - Motor PWM  : SumoEnv đảo ngược kênh l_raw (bánh Phải) và r_raw (bánh Trái),
+                 nên pivot = (pwm_r_norm - pwm_l_norm) / 2.0 để khớp quy ước C++
+                 (Góc dương + = Phải -> quay Phải: left > right).
 ==============================================================================
 """
 
 import math
 import numpy as np
-from src.env.config import AI_HZ, ROTATE_SPEED, STEPS_PER_AI, V_MAX_MPS, SENSOR_MAX_DIST_M
+from src.env.config import AI_HZ, ROTATE_SPEED, STEPS_PER_AI, SENSOR_MAX_DIST_M
 
 
 class RobotState:
     """Định nghĩa hệt như enum RobotState trong Config.h"""
     IDLE                = 0
     INIT_DELAY          = 1
-    ATK_STRIKE          = 2
-    ATK_LIFT            = 3
+    ATK_FIRST_FLANK     = 2
+    ATK_STRIKE          = 3
+    ATK_LIFT            = 4
     ATK_DELAY_RUSH      = 5
     ATK_LOCK            = 6
     ATK_STALEMATE_BRAKE = 7
@@ -41,18 +56,17 @@ class RobotState:
     REC_RECOVER         = 14
     SEARCH_ENEMY        = 15
     CALIBRATION         = 16
-    ATK_FIRST_FLANK     = 17
 
     _NAMES = {
-        0: "IDLE",                1: "INIT_DELAY",
-        2: "ATK_STRIKE",          3: "ATK_LIFT",
-                                  5: "ATK_DELAY_RUSH",
-        6: "ATK_LOCK",            7: "ATK_STALEMATE_BRAKE",
-        8: "DEF_ANTI_PUSH",       9: "DEF_SIDE_GUARD",
-        10: "DEF_REAR_GUARD",    11: "DEF_EDGE_AVOID",
-        12: "DEF_ANTI_LIFT",     13: "DEF_LAST_STAND",
-        14: "REC_RECOVER",       15: "SEARCH_ENEMY",
-        16: "CALIBRATION",       17: "FIRST_FLANK",
+        0: "IDLE",           1: "INIT_DELAY",
+        2: "1ST_FLANK",      3: "STRIKE",
+        4: "ATK_LIFT",       5: "DELAY_RUSH",
+        6: "LOCK",           7: "BRAKE",
+        8: "ANTI_PUSH",      9: "SIDE_GUARD",
+        10: "REAR_GUARD",    11: "EDGE_AVOID",
+        12: "ANTI_LIFT",     13: "LAST_STAND",
+        14: "RECOVER",       15: "SEARCH",
+        16: "CALIB_MODE",
     }
 
     @classmethod
@@ -61,84 +75,110 @@ class RobotState:
 
 
 class SystemData:
-    """Mô phỏng struct SystemData từ Config.h"""
+    """Mô phỏng struct SystemData từ Config.h (đơn vị chuẩn C++: mm, mm/s, G, độ)"""
     def __init__(self):
-        # Sensor readings (normalized 0..1)
-        self.dist = [1.0] * 5   # 5 ToF sensors: [-90,-45,0,45,90]
-        self.line = [0.0] * 4   # 4 TCRT edge:   [RR, FR, FL, RL]
+        # Raw Data (thứ tự C++: dist=[F, FL, FR, L, R], line=[FL, FR, BL, BR])
+        self.dist = [8190, 8190, 8190, 8190, 8190]
+        self.line = [4095, 4095, 4095, 4095]
 
-        # IMU (degrees / normalized)
-        self.pitch   = 0.0
-        self.roll    = 0.0
-        self.accelX  = 0.0
-        self.accelY  = 0.0
-        self.yaw = 0.0
-        self.imu_v_x = 0.0  # Estimated IMU velocity (mm/s)
+        # IMU & Kinematics Variables
+        self.pitch       = 0.0
+        self.roll        = 0.0
+        self.yaw         = 0.0
+        self.accelX      = 0.0
+        self.accelY      = 0.0
+        self.accelZ      = -1.0
+        self.enemy_angle = 0.0   # độ: Âm = Trái, Dương = Phải
+        self.v_0         = 0.0   # mm/s (ước lượng từ PWM)
+        self.v_e         = 0.0   # mm/s (vận tốc tiếp cận đối thủ)
+        self.t_robot     = 0.0
+        self.t_enemy     = 9999.0
+        self.current_PWM = 0
+        self.imu_v_x     = 0.0   # mm/s (tích phân rò từ accelX)
 
-        # Kinematics
-        self.enemy_angle = 0.0  # degrees, pos=left, neg=right (matching C++)
-        self.v_0         = 0.0  # own forward speed (normalized)
-        self.v_e         = 0.0  # estimated enemy closing speed
-
-        # Boolean flags
-        self.closingFast    = False
-        self.flkPossible    = False
-        self.fallOut        = False
-        self.liftDetected   = False
-        self.impactDetected = False
-        self.sideDanger     = False
-        self.edgeDetect     = False
-        self.isTargetLost   = True
-        self.liftedFront    = False
-        self.liftedRear     = False
-        self.beingLifted    = False
+        # Boolean Flags (tạo bởi Core 0 - SensorTask)
+        self.closingFast     = False
+        self.flkPossible     = False
+        self.fallOut         = False
+        self.liftDetected    = False
+        self.impactDetected  = False
+        self.sideDanger      = False
+        self.edgeDetect      = False
+        self.isTargetLost    = True
+        self.liftedFront     = False
+        self.liftedRear      = False
+        self.beingLifted     = False
+        self.timestamp       = 0.0
         self.hardwareFailure = False
-        
-        # ---- FSM Memories (Từ các biến static trong C++) ----
-        self.failed_strike_count = 0
-        self.lock_retries = 0
-        self.stalemate_cycles = 0
-        self.target_lost_start_time = 0
-        self.clean_edge_time = 0
-        self.dodge_dir = 1
-        self.turn_dir = 1
-        self.esc_l = -255  # Default: full reverse (equivalent to -PWM_MAX)
-        self.esc_r = -255
 
 
-# ============================================================
-# Observation layout (OBS_SIZE = 16):
-#   [0]  v_fwd   (normalized -1..1)
-#   [1]  omega   (normalized -1..1)
-#   [2]  accel_x (normalized -1..1,  MAX_ACCEL_OBS = 10G)
-#   [3]  accel_y (normalized -1..1,  MAX_ACCEL_OBS = 10G)
-#   [4]  pitch   (normalized -1..1 = -90..90°)
-#   [5]  roll    (normalized -1..1 = -90..90°)
-#   [6]  impact  (0 or 1)
-#   [7]  sensor[-90°]   (0=contact, 1=nothing)
-#   [8]  sensor[-45°]
-#   [9]  sensor[0°]     (front)
-#   [10] sensor[45°]
-#   [11] sensor[90°]
-#   [12] edge_RR        (0=safe, 1=danger)
-#   [13] edge_FR
-#   [14] edge_FL
-#   [15] edge_RL
-# ============================================================
+def _constrain(val, lo, hi):
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def _get_median3(arr):
+    a, b, c = arr[0], arr[1], arr[2]
+    if a > b:
+        a, b = b, a
+    if b > c:
+        b, c = c, b
+    if a > b:
+        a, b = b, a
+    return b
 
 
 class FSMAgent:
-    def __init__(self):
-        # ---- Thresholds (đơn vị: cm, tương ứng với dist đã quy đổi ×80) ----
-        self.CONF_ENY    = 79   # cm — Bắt được mục tiêu (bao trọn dải 80cm)
-        self.WARN_DIST   = 55   # cm — Vùng cảnh báo nguy hiểm (~550mm)
-        self.STRIKE_DIST = 45   # cm — Ngưỡng lao vào tấn công (~450mm)
-        self.DIST_CLOSE  = 30   # cm — Vùng tiếp xúc gần (~300mm)
-        self.DIST_CORNER_SCAN_MAX = 15.0  # cm — Địch vào tầm 150mm mới đủ điều kiện check hình học
-        self.TOF_SLID_MISMATCH_TH = 9.0   # cm — Lệch > 90mm nghĩa là d1/d2 đã trượt hoàn toàn ra không khí
-        self.PITCH_TH = 12.0              # Ngưỡng pitch (độ) cho lật và che mắt TCRT
+    def __init__(self, start_delay_ms=0.0):
+        """
+        Args:
+            start_delay_ms: Thời gian đếm ngược INIT_DELAY (ms).
+                            Phần cứng thật theo luật UTC dùng 3000ms;
+                            trong SIL mặc định 0ms vì đối thủ chạy ngay lập tức ở t=0.
+        """
+        self.START_DELAY_MS = float(start_delay_ms)
 
-        # ---- PWM ----
+        # ---- Constants từ config.cpp (đơn vị: mm, ms, độ, G) ----
+        self.CONF_ENY            = 1300
+        self.WARN_DIST           = 550
+        self.STRIKE_DIST         = 450
+        self.DIST_CLOSE          = 300
+        self.DIST_BLIND          = 2000
+        self.DIST_CORNER_SCAN_MAX = 150
+        self.TOF_SLID_MISMATCH_TH = 90
+
+        # Timing (ms)
+        self.MIN_STT_TIME      = 50.0
+        self.PUSH_MS           = 500.0
+        self.HOLD_PUSH_MS      = 500.0
+        self.TIMEOUT_MAX       = 500.0
+        self.ATK_LOCK_TIME     = 250.0
+        self.SIDE_DANGER_TIME  = 80.0
+        self.FLK_STABLE_TIME   = 100.0
+        self.EDGE_TIMEOUT      = 300.0
+        self.MAX_RECOVER_TIME  = 800.0
+        self.FLK_DEBOUNCE_TIME = 30.0
+
+        # System
+        self.RETRY_LIMIT      = 7
+        self.MAX_LOCK_RETRIES = 2
+        self.TCRT_EDGE_TH     = 500
+        self.TCRT_LIFT_TH     = 3000
+        self.MEDIAN_WINDOW    = 3
+
+        # Kinematics Calibration
+        self.V_MAX_60      = 500.0
+        self.OMEGA_60      = 180.0
+        self.BOT_HALF_WIDTH = 80.0
+        self.R_SIDE_MARGIN = 50.0
+        self.R_SIDE        = self.BOT_HALF_WIDTH + self.R_SIDE_MARGIN
+        self.PITCH_TH      = 8.5
+        self.ACC_IMPACT_TH = 0.45
+        self.SENSOR_SIN    = [0.0, -0.7071, 0.7071, -1.0, 1.0]
+        self.SENSOR_COS    = [1.0,  0.7071, 0.7071,  0.0, 0.0]
+        self.V_EMA_ALPHA   = 0.25
+        self.V_DEADBAND_MM = 5.0
+
+        # Motor PWM (0-255)
         self.PWM_MAX         = 255
         self.PWM_STRIKE_HOLD = 240
         self.PWM_HIGH        = 220
@@ -148,78 +188,109 @@ class FSMAgent:
         self.PWM_TURN_MIN    = 130
         self.PWM_PIVOT       = 50
 
-        self.KP_STEERING     = 7.5
+        # Angles
+        self.ANGLE_TIGHT  = 5.0
+        self.ANGLE_WIDE   = 15.0
+        self.ANGLE_LOST   = 20.0
+        self.ANGLE_FLANK  = 25.0
+        self.ANGLE_REAR   = -120.0
+        self.ANGLE_BIN_RES = 5.0
+        self.KP_STEERING  = 7.5
+        self.ANGLE_SLOPPY = 30.0
 
-        # ---- Timing ----
-        self.DT_MS = 1000.0 / AI_HZ  # AI Frequency Tick duration in ms
-        self.TIMEOUT_MAX = 500
+        # Simulation tick
+        self.DT_MS = 1000.0 / AI_HZ
 
-        # ---- History Buffer for VL53L1X ToF delay simulation ----
+        # ---- Core 0 (SensorTask) static memories ----
         self.observation_history = []
+        self.last_tof_poll_time  = -999.0
+        self.dist_history        = [[8190, 8190, 8190] for _ in range(5)]
+        self.dist_idx            = [0] * 5
+        self.last_valid_dist     = [8190] * 5
+        self.spike_count         = [0] * 5
 
-        # ---- First Flank controls ----
-        self.has_first_flanked = False
-        self.stored_first_angle = 0.0
-        self.flank_scenario = 0
-        self.first_flank_turn_dir = 1
+        self.real_v_e             = 0.0
+        self.real_closingFast     = False
+        self.real_t_robot         = 0.0
+        self.real_t_enemy         = 9999.0
+        self.prev_d               = 8190.0
+        self.fast_trigger_time    = 0.0
+        self.last_kinematic_time  = 0.0
+        self.last_any_tof_time    = 0.0
+        self.condition_flank_met  = False
+        self.flk_timer_start      = 0.0
+        self.last_flk_true_time   = 0.0
 
-        # ---- Stalemate / Push-back controls ----
-        self.forced_brake_count = 0
-        self.super_brake_count = 0
-        self.is_super_brake = False
-        self.is_ultra_brake = False
+        self.last_vx_time         = 0.0
+        self.estimated_vx         = 0.0
+        self.pitch_up_start       = 0.0
+        self.pitch_down_start     = 0.0
+        self.safe_timer_start     = -999.0
+        self.ema_horizontal_accel = 0.0
+        self.side_danger_start    = 0.0
 
-        # ---- FSM state ----
-        self.current_state       = RobotState.INIT_DELAY
-        self.previous_state      = RobotState.IDLE
-        self.state_start_time    = 0
-        self.abs_strike_start    = 0
-        self.current_time        = 0
-        self.state_just_entered  = True
-        self._last_executed_state = None  # C++ pattern: detect entry bằng cách so sánh state trước/sau
+        # ---- Core 1 (FSMTask) state & static memories ----
+        self.sys_data         = SystemData()
+        self.current_time     = 0.0
+        self.current_state    = RobotState.INIT_DELAY
+        self.previous_state   = RobotState.IDLE
+        self.state_start_time = 0.0
+        self.state_just_entered = True
+        self._last_processed_state = RobotState.IDLE
 
-        # ---- Internal memory ----
-        self.sys_data    = SystemData()
-        self.search_dir  = 1
-        self.prev_d = 8190.0
-        self.real_v_e = 0.0
-        self.real_closingFast = False
-        self.fast_trigger_time = 0
-        self.last_kinematic_time = 0
-        self.estimated_vx = 0.0
-
-        # ---- FSM Memories (mirrors static vars in C++ FSMTask) ----
-        self.failed_strike_count    = 0
-        self.lock_retries           = 0
-        self.stalemate_cycles       = 0
-        self.target_lost_start_time = 0
-        self.clean_edge_time        = 0
-        self.side_danger_start_time = 0
-        self.flk_start_time         = 0
-        self.dodge_dir              = 1
-        self.turn_dir               = 1
-        self.enemy_is_dangerously_close = False
-        self.esc_l                  = -self.PWM_MAX
-        self.esc_r                  = -self.PWM_MAX
+        self.failed_strike_count        = 0
+        self.target_lost_start_time     = 0.0
+        self.forced_brake_count         = 0
+        self.super_brake_count          = 0
         self.has_confirmed_first_strike = False
-        self.strike_edge_count      = 0
-        self.edge_ignore_start      = 0
-        self.should_ignore_edge     = False
-        self.edge_avoid_clear_time  = 0
-        self.edge_avoid_last_esc_l  = 0
-        self.edge_avoid_last_esc_r  = 0
+        self.strike_edge_count          = 0
+        self.edge_ignore_start          = 0.0
+        self.should_ignore_edge         = False
 
-        # ---- Traction Control Memories ----
-        self.current_pwm_L          = 0
-        self.current_pwm_R          = 0
+        self.has_first_flanked  = False
+        self.stored_first_angle = 0.0
+        self.HIST_SIZE          = 50
+        self.angle_histogram    = [999.0] * self.HIST_SIZE
+        self.hist_idx           = 0
+        self.stalemate_cycles   = 0
 
-        # Dynamic memory attributes reset
-        self.ema_horizontal_accel   = 0.0
-        self.side_turn_left         = True
-        self.safe_ground_time       = 0
-        self.last_stand_stable_time = 0
-        self.lift_front_start_time  = 0
-        self.lift_rear_start_time   = 0
+        # Per-state static variables (khớp với static vars trong từng case của FSMTask.cpp)
+        self.flank_scenario          = 0
+        self.first_flank_turn_dir    = 1
+        self.edge_clear_time         = 0.0
+        self.edge_last_esc_l         = 0
+        self.edge_last_esc_r         = 0
+        self.last_stand_stable_time  = 0.0
+        self.anti_lift_base_pwm      = -self.PWM_MAX
+        self.anti_lift_safe_time     = 0.0
+        self.side_guard_turn_dir     = 1
+        self.rear_guard_turn_dir     = 1
+        self.rear_guard_start_yaw    = 0.0
+        self.search_dir              = 1
+        self.recover_turn_dir        = 1
+        self.lock_retries            = 0
+        self.pushed_back_start       = 0.0
+        self.abs_strike_start        = 0.0
+        self.continuous_vx_start     = 0.0
+        self.rear_safe_timer         = 0.0
+        self.edge_anchor_active      = False
+        self.is_super_brake          = False
+        self.is_ultra_brake          = False
+
+        # ---- MotorControl.cpp static memories (Deadtime 12ms + Traction Control) ----
+        self.last_cmd_pwm        = [0, 0]
+        self.active_pwm          = 0
+        self.last_left_sign      = 0
+        self.last_right_sign     = 0
+        self.left_deadtime_start = 0.0
+        self.right_deadtime_start = 0.0
+        self.left_zero_start     = 0.0
+        self.right_zero_start    = 0.0
+        self.left_in_deadtime    = False
+        self.right_in_deadtime   = False
+        self.current_pwm_L       = 0
+        self.current_pwm_R       = 0
+        self.last_ramp_time      = 0.0
 
         # ---- Flat attrs cho renderer ----
         self.v_e            = 0.0
@@ -232,13 +303,10 @@ class FSMAgent:
 
     @property
     def current_state_name(self):
-        """Trả về tên state dạng string để renderer hiển thị"""
         return RobotState.name(self.current_state)
 
-    # ----------------------------------------------------------
     def reset(self):
-        """Gọi trước mỗi ván mới"""
-        self.__init__()
+        self.__init__(start_delay_ms=self.START_DELAY_MS)
 
     # ==========================================================
     # PUBLIC API
@@ -246,730 +314,924 @@ class FSMAgent:
     def select_action(self, observation):
         self.current_time += self.DT_MS
 
-        # Lưu trữ observation vào lịch sử
+        # 1. Core 0: SensorTask (có độ trễ đo 33ms của VL53L1X)
         self.observation_history.append(np.copy(observation))
-
-        # Số lượng frame trễ tương ứng với 33ms timing budget của VL53L1X
         delay_frames = int(round(33.0 / self.DT_MS))
-
-        # Trích xuất và trì hoãn dữ liệu ToF (chỉ số 7..11 trong obs 16 phần tử)
         delayed_obs = np.copy(observation)
         if len(self.observation_history) > delay_frames:
             hist_obs = self.observation_history[-delay_frames - 1]
             delayed_obs[7:12] = hist_obs[7:12]
-            # Giới hạn dung lượng hàng đợi
             self.observation_history = self.observation_history[-delay_frames - 2:]
 
         self._run_sensor_task(delayed_obs)
-        self._check_global_safety()
 
-        # ---- Entry detection (C++ last_processed_state pattern) ----
-        # state_just_entered = True ngay và chỉ ngay frame đầu tiên chạy state mới.
-        # Việc chuyển state có thể xảy ra trong _check_global_safety() (frame hiện tại)
-        # hoặc trong _run_current_state() (frame trước) — cả hai đều được detect đúng.
-        self.state_just_entered   = (self.current_state != self._last_executed_state)
-        self._last_executed_state = self.current_state
+        # 2. Core 1: FSMTask (Kamikaze timer, lost_duration, Global Safety, Switch-Case)
+        self._update_kamikaze_timer()
 
-        action_pwm = self._run_current_state()
-        return self._convert_pwm_to_action(action_pwm)
+        data = self.sys_data
+        if data.isTargetLost:
+            if self.target_lost_start_time == 0.0:
+                self.target_lost_start_time = self.current_time
+        else:
+            self.target_lost_start_time = 0.0
+        lost_duration = (self.current_time - self.target_lost_start_time) if self.target_lost_start_time > 0.0 else 0.0
+
+        hw_halt = self._check_global_safety()
+        if hw_halt:
+            pwm_cmd = [0, 0]
+        else:
+            pwm_cmd = self._run_current_state(lost_duration)
+
+        # Cập nhật state_just_entered theo đúng mẫu last_processed_state ở cuối vòng lặp FSMTask.cpp
+        if self._last_processed_state == self.current_state:
+            self.state_just_entered = False
+        self._last_processed_state = self.current_state
+
+        if pwm_cmd is not None:
+            self.last_cmd_pwm = pwm_cmd
+        return self._drive_bot(self.last_cmd_pwm[0], self.last_cmd_pwm[1])
 
     # ==========================================================
-    # CORE 0 – SENSOR TASK
+    # CORE 0 – SENSOR TASK (Mirror 1-1 từ SensorTask.cpp)
     # ==========================================================
+    def _get_estimated_velocity(self, pwm):
+        if abs(pwm) < 30:
+            return 0.0
+        return (float(pwm) / 150.0) * self.V_MAX_60
+
     def _run_sensor_task(self, obs):
         data = self.sys_data
+        now = self.current_time
+        data.current_PWM = self.active_pwm
+        data.timestamp = now
 
-        # --- 1. Parse raw observation ---
-        max_dist_cm = SENSOR_MAX_DIST_M * 100.0
-        data.dist = [float(obs[7 + k]) * max_dist_cm for k in range(5)]  # 5 ToF → cm
-        data.line = [float(obs[12 + k]) for k in range(4)]   # 4 edge (0/1)
-        data.pitch  = float(obs[4]) * 90.0   # restore degrees
-        data.roll   = float(obs[5]) * 90.0
-        data.accelX = float(obs[2])
-        data.accelY = float(obs[3])
-        # Quy đổi v_0 từ normalized sang m/s theo V_MAX_MPS thực tế của cấu hình
-        data.v_0    = float(obs[0]) * V_MAX_MPS
-        
-        # Tích phân tương đối góc Yaw từ vận tốc góc Gyro (omega là rad/physics_tick → nhân STEPS_PER_AI)
-        omega_deg_ai_step = math.degrees(float(obs[1]) * ROTATE_SPEED) * STEPS_PER_AI
-        data.yaw    = (data.yaw + omega_deg_ai_step + 180) % 360 - 180
-        # Sửa lỗi map ngược trục X của cảm biến quang học:
-        # Sumo Env gửi về: [-90(R), -45(FR), 0(F), +45(FL), +90(L)]
-        # Nhưng C++ FSM ngầm định: Âm = Trái (Left), Dương = Phải (Right).
-        s_ll    = data.dist[4]   # LEFT (+90 trong Env)
-        s_left  = data.dist[3]   # FRONT LEFT (+45 trong Env)
-        s_front = data.dist[2]   # FRONT  (0)
-        s_right = data.dist[1]   # FRONT RIGHT (-45 trong Env)
-        s_rr    = data.dist[0]   # RIGHT (-90 trong Env)
+        # 1. Đọc 5 cảm biến ToF theo đúng thứ tự C++: [0:F, 1:FL, 2:FR, 3:L, 4:R]
+        #    Chu kỳ đo VL53L1X >= 28ms (hoặc lần đọc đầu tiên)
+        max_dist_mm = SENSOR_MAX_DIST_M * 1000.0
+        raw_norm = [
+            float(obs[9]),   # 0: Front (0°)
+            float(obs[10]),  # 1: Front-Left (+45° trong Env)
+            float(obs[8]),   # 2: Front-Right (-45° trong Env)
+            float(obs[11]),  # 3: Left (+90° trong Env)
+            float(obs[7]),   # 4: Right (-90° trong Env)
+        ]
 
-        # Ước lượng góc địch bằng thuật toán trung bình có trọng số lượng giác giống hệt cpp
-        sum_x = 0.0
-        sum_y = 0.0
-        sum_weights = 0.0
-        # Lookup tables theo thứ tự cảm biến Python: [s_rr (Right_Flank), s_right (Front-Right), s_front (Front), s_left (Front-Left), s_ll (Left-Flank)]
-        # Map về đúng hệ quy chiếu C++: Left = Âm (-), Right = Dương (+)
-        SENSOR_SIN = [1.0, 0.7071, 0.0, -0.7071, -1.0]
-        SENSOR_COS = [0.0, 0.7071, 1.0, 0.7071, 0.0]
-        
-        for i in range(5):
-            if data.dist[i] < self.CONF_ENY:
-                d_mm = data.dist[i] * 10.0  # cm → mm (dist đã là cm, ×10 để ra mm)
-                d_val = 1.0 if d_mm < 1.0 else d_mm
-                weight = 1000000.0 / (d_val * d_val)
-                sum_x += SENSOR_SIN[i] * weight
-                sum_y += SENSOR_COS[i] * weight
-                sum_weights += weight
-                
-        if sum_weights > 0.0:
-            data.enemy_angle = math.degrees(math.atan2(sum_x, sum_y))
+        has_new_tof = False
+        if self.last_tof_poll_time < 0.0 or (now - self.last_tof_poll_time >= 28.0):
+            has_new_tof = True
+            self.last_tof_poll_time = now
+            for i in range(5):
+                raw_dist = 8190 if raw_norm[i] >= 0.999 else int(max(0.0, round(raw_norm[i] * max_dist_mm)))
 
-        # Cập nhật cờ mất mục tiêu trước khi tính vận tốc tiếp cận v_e
-        data.isTargetLost = all(dist_cm >= self.CONF_ENY for dist_cm in data.dist)
+                if self.current_state in (RobotState.IDLE, RobotState.INIT_DELAY):
+                    self.dist_history[i][self.dist_idx[i]] = raw_dist
+                    self.dist_idx[i] = (self.dist_idx[i] + 1) % self.MEDIAN_WINDOW
+                    data.dist[i] = _get_median3(self.dist_history[i])
+                    self.last_valid_dist[i] = data.dist[i]
+                else:
+                    delta_dist = raw_dist - self.last_valid_dist[i]
+                    if delta_dist > 200 and self.last_valid_dist[i] < 1500:
+                        self.spike_count[i] += 1
+                        if self.spike_count[i] <= 1:
+                            raw_dist = self.last_valid_dist[i]
+                        else:
+                            self.last_valid_dist[i] = raw_dist
+                    else:
+                        self.spike_count[i] = 0
+                        self.last_valid_dist[i] = raw_dist
+                    data.dist[i] = raw_dist
 
-        # Kinematic calculations (matching SensorTask.cpp)
-        # d is closest distance in mm
-        d = min(data.dist) * 10.0  # cm -> mm
-        dt_seconds = 1.0 / AI_HZ
-        
-        if not data.isTargetLost and self.prev_d < 8190.0:
-            delta_d = d - self.prev_d
-            # Lọc Deadband (V_DEADBAND_MM = 5.0)
-            if abs(delta_d) <= 5.0:
-                delta_d = 0.0
-            
-            v_raw = -delta_d / dt_seconds  # mm/s: Positive = closing
-            
-            # EMA filter (V_EMA_ALPHA = 0.25)
-            self.real_v_e = (0.25 * v_raw) + (0.75 * self.real_v_e)
-            
-            # Phân loại closingFast
-            if self.real_v_e > 450.0:
-                self.real_closingFast = True
-                self.fast_trigger_time = self.current_time
-            elif self.real_v_e < 350.0:
-                if (self.current_time - self.fast_trigger_time) >= 500:
-                    self.real_closingFast = False
-        else:
+        # 2. Tính tọa độ trọng tâm địch & Kinematics khi có mẫu ToF mới
+        if has_new_tof:
+            sum_x = 0.0
+            sum_y = 0.0
+            sum_weights = 0.0
+            d_closest = 8190.0
+
+            for i in range(5):
+                if data.dist[i] < self.CONF_ENY:
+                    d_val = 1.0 if data.dist[i] < 1.0 else float(data.dist[i])
+                    weight = 1000000.0 / (d_val * d_val)
+                    sum_x += self.SENSOR_SIN[i] * weight
+                    sum_y += self.SENSOR_COS[i] * weight
+                    sum_weights += weight
+                    if data.dist[i] < d_closest:
+                        d_closest = float(data.dist[i])
+
+            if sum_weights > 0.0:
+                data.isTargetLost = False
+                data.enemy_angle = math.degrees(math.atan2(sum_x, sum_y))
+                d = d_closest
+            else:
+                data.isTargetLost = True
+                d = 8190.0
+
+            self.last_any_tof_time = now
+            if self.last_kinematic_time == 0.0:
+                self.last_kinematic_time = now
+                self.prev_d = d
+            dt_kinematic = (now - self.last_kinematic_time) / 1000.0
+
+            if not data.isTargetLost and self.prev_d < 8190.0:
+                if dt_kinematic >= 0.025:
+                    delta_d = d - self.prev_d
+                    if abs(delta_d) <= self.V_DEADBAND_MM:
+                        delta_d = 0.0
+                    v_raw = -delta_d / dt_kinematic  # mm/s (+: đang tiến lại gần)
+
+                    self.real_v_e = (self.V_EMA_ALPHA * v_raw) + ((1.0 - self.V_EMA_ALPHA) * self.real_v_e)
+
+                    if self.real_v_e > 450.0:
+                        self.real_closingFast = True
+                        self.fast_trigger_time = now
+                    elif self.real_v_e < 350.0:
+                        if (now - self.fast_trigger_time) >= 500.0:
+                            self.real_closingFast = False
+
+                    self.prev_d = d
+                    self.last_kinematic_time = now
+            else:
+                self.real_v_e = 0.0
+                self.real_closingFast = False
+                self.fast_trigger_time = 0.0
+                self.prev_d = d
+                self.last_kinematic_time = now
+
+            # Tính Intercept Point để tạt sườn (flkPossible)
+            T_MARGIN = 0.1
+            alpha_rad = math.radians(data.enemy_angle)
+            x_e = d * math.sin(alpha_rad)
+            y_e = d * math.cos(alpha_rad)
+            side_rad = math.radians(data.enemy_angle - 90.0)
+            x_p = x_e + self.R_SIDE * math.sin(side_rad)
+            y_p = y_e + self.R_SIDE * math.cos(side_rad)
+            l_path = math.hypot(x_p, y_p)
+            theta_target = math.degrees(math.atan2(x_p, y_p))
+
+            self.real_t_robot = (abs(theta_target) / self.OMEGA_60) + (l_path / self.V_MAX_60)
+            self.real_t_enemy = 9999.0 if self.real_v_e < 5.0 else (self.R_SIDE / self.real_v_e)
+            if d <= self.DIST_CLOSE or data.isTargetLost:
+                self.condition_flank_met = False
+            else:
+                self.condition_flank_met = (self.real_t_robot + T_MARGIN) < self.real_t_enemy
+
+        elif self.last_any_tof_time != 0.0 and (now - self.last_any_tof_time > 150.0):
             self.real_v_e = 0.0
             self.real_closingFast = False
-            self.fast_trigger_time = 0
+            data.isTargetLost = True
 
-        self.prev_d = 8190.0 if data.isTargetLost else d
-        data.v_e = self.real_v_e / 1000.0  # mm/s -> m/s
+        data.v_e = self.real_v_e
         data.closingFast = self.real_closingFast
+        data.t_robot = self.real_t_robot
+        data.t_enemy = self.real_t_enemy
+        data.v_0 = self._get_estimated_velocity(data.current_PWM)
 
-        # TÍCH PHÂN VẬN TỐC TỪ IMU (Leaky Integrator)
-        dt_kinematic = (self.current_time - self.last_kinematic_time) / 1000.0
-        if self.last_kinematic_time == 0:
-            dt_kinematic = 0.040
-            self.last_kinematic_time = self.current_time
-
-        if dt_kinematic >= 0.040:
-            # Đổi gia tốc từ G sang mm/s^2 (1G ~ 9810 mm/s^2)
-            # data.accelX * 10.0 là gia tốc dạng G
-            accel_mm_s2 = (data.accelX * 10.0) * 9810.0
-            
-            # Hệ số 0.92 giúp xả trôi dạt về 0 nhanh chóng khi xe đứng yên
-            self.estimated_vx = (self.estimated_vx * 0.92) + (accel_mm_s2 * dt_kinematic)
-            data.imu_v_x = self.estimated_vx
-            self.last_kinematic_time = self.current_time
-
-        # --- 3. Boolean flags ---
-        # THUẬT TOÁN NHẬN DIỆN VA CHẠM (IMPACT DETECTION)
-        # 1. Lấy Vector 2D (Mặt phẳng XY), phục hồi scale (nhân 10.0 theo config MAX_ACCEL_OBS)
-        horizontal_accel = math.sqrt((data.accelX * 10.0)**2 + (data.accelY * 10.0)**2)
-        
-        self.ema_horizontal_accel = (0.43 * horizontal_accel) + (0.57 * self.ema_horizontal_accel)
-        
-        # 3. Xung lực va chạm (Jolt) là chênh lệch đột ngột giữa tức thời và EMA
-        impact_jolt = abs(horizontal_accel - self.ema_horizontal_accel)
-        
-        # 4. Kích hoạt cờ nếu giật cục vượt ngưỡng
-        ACC_IMPACT_TH = 0.45
-        data.impactDetected = (impact_jolt > ACC_IMPACT_TH)
-        data.edgeDetect     = self._compute_edge()
-        data.liftedFront    = self._compute_lifted_front()
-        data.liftedRear     = self._compute_lifted_rear()
-        data.liftDetected   = data.liftedFront or data.liftedRear
-        data.beingLifted    = data.liftDetected
-        data.sideDanger     = self._compute_side_danger()
-        data.fallOut        = self._compute_fallout()
-        raw_flk = (
-            not data.isTargetLost and
-            s_front >= self.WARN_DIST and
-            (s_ll < self.CONF_ENY or s_rr < self.CONF_ENY)
-        )
-        if raw_flk:
-            if self.flk_start_time == 0:
-                self.flk_start_time = self.current_time
-            data.flkPossible = (self.current_time - self.flk_start_time) >= 100.0
+        # Debounce cờ tạt sườn
+        if self.condition_flank_met:
+            self.last_flk_true_time = now
+            if self.flk_timer_start == 0.0:
+                self.flk_timer_start = now
+            if (now - self.flk_timer_start) >= self.FLK_STABLE_TIME:
+                data.flkPossible = True
         else:
-            self.flk_start_time = 0
-            data.flkPossible = False
+            if (now - self.last_flk_true_time) > self.FLK_DEBOUNCE_TIME:
+                self.flk_timer_start = 0.0
+                data.flkPossible = False
 
-        # --- 4. Expose flat attrs cho renderer ---
-        self.v_e            = data.v_e
-        self.v_0            = data.v_0
+        # 3. Cảm biến Line TCRT theo đúng thứ tự C++: [0:FL, 1:FR, 2:BL, 3:BR]
+        #    SumoEnv obs[12..15] = [RR, FR, FL, RL] (1.0=trắng -> 0, 0.0=đen -> 4095)
+        data.line[0] = 0 if float(obs[14]) > 0.5 else 4095  # FL
+        data.line[1] = 0 if float(obs[13]) > 0.5 else 4095  # FR
+        data.line[2] = 0 if float(obs[15]) > 0.5 else 4095  # BL (RL)
+        data.line[3] = 0 if float(obs[12]) > 0.5 else 4095  # BR (RR)
+
+        # 4. IMU: accel (G), pitch/roll (độ), yaw liên tục (không wrap để REAR_GUARD đo đủ 180°)
+        data.accelX = float(obs[2]) * 10.0
+        data.accelY = float(obs[3]) * 10.0
+        data.pitch  = float(obs[4]) * 90.0
+        data.roll   = float(obs[5]) * 90.0
+
+        # Tích phân Yaw liên tục theo biến thiên góc thực của bước AI
+        dyaw_deg = math.degrees(float(obs[1]) * ROTATE_SPEED) * STEPS_PER_AI
+        data.yaw += dyaw_deg
+
+        # Tích phân rò vận tốc tuyến tính imu_v_x mỗi >= 40ms (mm/s)
+        if self.last_vx_time == 0.0:
+            self.last_vx_time = now
+        dt_vx = (now - self.last_vx_time) / 1000.0
+        if dt_vx >= 0.040:
+            if dt_vx <= 0.25:
+                accel_mm_s2 = data.accelX * 9810.0
+                self.estimated_vx = (self.estimated_vx * 0.92) + (accel_mm_s2 * dt_vx)
+            else:
+                self.estimated_vx = 0.0
+            data.imu_v_x = self.estimated_vx
+            self.last_vx_time = now
+
+        # 5. Debounce góc nghiêng 80ms + lọc TCRT giả khi hếch mũi/đuôi
+        raw_pitchUp   = data.pitch > self.PITCH_TH
+        raw_pitchDown = data.pitch < -self.PITCH_TH
+
+        pitchUp = False
+        if raw_pitchUp:
+            if self.pitch_up_start == 0.0:
+                self.pitch_up_start = now
+            if (now - self.pitch_up_start) >= 80.0:
+                pitchUp = True
+        else:
+            self.pitch_up_start = 0.0
+
+        pitchDown = False
+        if raw_pitchDown:
+            if self.pitch_down_start == 0.0:
+                self.pitch_down_start = now
+            if (now - self.pitch_down_start) >= 80.0:
+                pitchDown = True
+        else:
+            self.pitch_down_start = 0.0
+
+        rollChange = abs(data.roll) > self.PITCH_TH
+        isTipping = pitchUp or pitchDown or rollChange
+
+        ignore_front = raw_pitchUp
+        ignore_rear  = raw_pitchDown
+
+        edge_FL = (not ignore_front) and (data.line[0] <= self.TCRT_EDGE_TH)
+        edge_FR = (not ignore_front) and (data.line[1] <= self.TCRT_EDGE_TH)
+        edge_BL = (not ignore_rear)  and (data.line[2] <= self.TCRT_EDGE_TH)
+        edge_BR = (not ignore_rear)  and (data.line[3] <= self.TCRT_EDGE_TH)
+        raw_edge = edge_FL or edge_FR or edge_BL or edge_BR
+
+        # Lọc nhiễu giữ vạch trắng 20ms (SensorTask.cpp)
+        if raw_edge:
+            data.edgeDetect = True
+            self.safe_timer_start = now
+        else:
+            if (now - self.safe_timer_start) >= 20.0:
+                data.edgeDetect = False
+            else:
+                data.edgeDetect = True
+
+        # Phân tích trạng thái nâng / rơi (SumoEnv không có TCRT bụng nên liftDetected = False)
+        data.liftDetected = False
+        enemy_at_rear = (data.dist[3] < self.WARN_DIST) or (data.dist[4] < self.WARN_DIST)
+        data.liftedFront = pitchUp and (data.dist[0] < self.WARN_DIST) and (not data.liftDetected)
+        data.liftedRear  = pitchDown and enemy_at_rear
+        data.fallOut     = (not data.liftDetected) and isTipping
+        data.beingLifted = data.liftedFront
+
+        # 6. Thuật toán nhận diện va chạm (EMA 0.15 / 0.85 như SensorTask.cpp)
+        horizontal_accel = math.hypot(data.accelX, data.accelY)
+        self.ema_horizontal_accel = (0.15 * horizontal_accel) + (0.85 * self.ema_horizontal_accel)
+        impact_jolt = abs(horizontal_accel - self.ema_horizontal_accel)
+        data.impactDetected = (impact_jolt > self.ACC_IMPACT_TH)
+
+        # 7. Cảnh báo địch rúc sườn (cả 4 cảm biến ±45° và ±90° giữ >= 80ms)
+        is_side_close = (
+            data.dist[1] < self.WARN_DIST or data.dist[2] < self.WARN_DIST or
+            data.dist[3] < self.WARN_DIST or data.dist[4] < self.WARN_DIST
+        )
+        if is_side_close:
+            if self.side_danger_start == 0.0:
+                self.side_danger_start = now
+            if (now - self.side_danger_start) >= self.SIDE_DANGER_TIME:
+                data.sideDanger = True
+        else:
+            self.side_danger_start = 0.0
+            data.sideDanger = False
+
+        # Expose flat attrs cho renderer (v_0 hiển thị theo m/s cho gọn)
+        self.v_e            = data.v_e / 1000.0
+        self.v_0            = data.v_0 / 1000.0
         self.enemy_angle    = data.enemy_angle
         self.closingFast    = data.closingFast
         self.flkPossible    = data.flkPossible
         self.sideDanger     = data.sideDanger
         self.impactDetected = data.impactDetected
 
-    # ----------------------------------------------------------
-    # _compute_* helpers
-    # ----------------------------------------------------------
-    def _compute_edge(self):
-        """True nếu ≥1 góc xe thực sự chạm vạch trắng (có lọc IMU).
-
-        Khi mũi xe hếch lên (pitch > PITCH_TH) do chui được xuống gầm địch,
-        mắt TCRT phía trước chĩa vào không khí → đọc ra vạch trắng giả.
-        Tương tự cho đuôi xe khi bị nêm từ phía sau.
-        Mirrors: ignore_front / ignore_rear trong FSMTask.cpp (Core 1).
-        """
-        data = self.sys_data
-
-        # Mũi hếch lên → TCRT trước (FL, FR) không đáng tin
-        ignore_front = (data.pitch >  self.PITCH_TH)
-        # Đuôi hếch lên → TCRT sau  (RL, RR) không đáng tin
-        ignore_rear  = (data.pitch < -self.PITCH_TH)
-
-        # Mapping chuẩn từ SumoEnv: [0]=RR, [1]=FR, [2]=FL, [3]=RL
-        rr_hit = (data.line[0] > 0.5) and not ignore_rear  # Rear Right
-        fr_hit = (data.line[1] > 0.5) and not ignore_front # Front Right
-        fl_hit = (data.line[2] > 0.5) and not ignore_front # Front Left
-        rl_hit = (data.line[3] > 0.5) and not ignore_rear  # Rear Left
-
-        return rr_hit or fr_hit or fl_hit or rl_hit
-
-
-    def _compute_lifted_front(self):
-        """Mũi xe bị nâng: pitch dương > ngưỡng và duy trì ít nhất 80ms"""
-        raw_lift = self.sys_data.pitch > self.PITCH_TH
-        if raw_lift:
-            if self.lift_front_start_time == 0:
-                self.lift_front_start_time = self.current_time
-            return (self.current_time - self.lift_front_start_time) >= 80.0
-        else:
-            self.lift_front_start_time = 0
-            return False
-
-    def _compute_lifted_rear(self):
-        """Đuôi xe bị nâng: pitch âm < ngưỡng và duy trì ít nhất 80ms"""
-        raw_lift = self.sys_data.pitch < -self.PITCH_TH
-        if raw_lift:
-            if self.lift_rear_start_time == 0:
-                self.lift_rear_start_time = self.current_time
-            return (self.current_time - self.lift_rear_start_time) >= 80.0
-        else:
-            self.lift_rear_start_time = 0
-            return False
-
-    def _compute_side_danger(self):
-        """Địch áp sát hông (sensor ±90°) - Yêu cầu ổn định 80ms"""
-        raw_danger = self.sys_data.dist[0] < self.WARN_DIST or self.sys_data.dist[4] < self.WARN_DIST
-        
-        if raw_danger:
-            if self.side_danger_start_time == 0:
-                self.side_danger_start_time = self.current_time
-            return (self.current_time - self.side_danger_start_time) >= 80.0
-        else:
-            self.side_danger_start_time = 0
-            return False
-
-    def _compute_fallout(self):
-        """Lật xe / rớt đài cực đoan"""
-        return abs(self.sys_data.pitch) > 45.0 or \
-               abs(self.sys_data.roll)  > 45.0
-
     # ==========================================================
-    # CORE 1 – FSM LOGIC
+    # CORE 1 – GLOBAL SAFETY & STATE TRANSITION (FSMTask.cpp)
     # ==========================================================
-    def _check_global_safety(self):
-        data = self.sys_data
-        original_state = self.current_state
-        is_self_jerk   = (self.current_time - self.state_start_time < 80)
-
+    def _update_kamikaze_timer(self):
         self.should_ignore_edge = False
-        if self.edge_ignore_start > 0:
-            if self.current_time - self.edge_ignore_start < 5000:
+        if self.edge_ignore_start > 0.0:
+            if (self.current_time - self.edge_ignore_start) < 5000.0:
                 self.should_ignore_edge = True
             else:
-                self.edge_ignore_start = 0      # Hết 5s, mở lại cảm biến vạch
-                self.strike_edge_count = 0      # Xóa nợ, đếm lại từ đầu
+                self.edge_ignore_start = 0.0
+                self.strike_edge_count = 0
 
+    def _check_global_safety(self):
+        """Trả về True nếu cần ghi đè phanh cứng [0, 0] do hardwareFailure."""
+        if self.current_state in (RobotState.IDLE, RobotState.INIT_DELAY, RobotState.CALIBRATION):
+            return False
+
+        data = self.sys_data
+        is_self_jerk = (self.current_time - self.state_start_time) < 80.0
+
+        # ƯU TIÊN 0: Cảm biến chết lâm sàng
         if data.hardwareFailure:
             if self.current_state != RobotState.DEF_LAST_STAND:
                 self._enter_state(RobotState.DEF_LAST_STAND)
-                return True
+            return True
 
-        elif data.fallOut:
+        # ƯU TIÊN 1: Lật xe / rớt đài
+        if data.fallOut:
             if self.current_state != RobotState.DEF_LAST_STAND:
                 self._enter_state(RobotState.DEF_LAST_STAND)
 
-        elif data.beingLifted:
+        # ƯU TIÊN 2: Bị xới gầm / nhấc bổng
+        elif data.liftedFront or data.liftedRear or data.beingLifted:
             if self.current_state != RobotState.DEF_ANTI_LIFT:
                 self._enter_state(RobotState.DEF_ANTI_LIFT)
 
+        # ƯU TIÊN 3: Gặp vạch trắng (Edge)
         elif data.edgeDetect and not self.should_ignore_edge:
-            # KIỂM TRA NGOẠI LỆ: Đang tấn công mà bị đẩy lùi chạm vạch đuôi (mũi không chạm)
-            rr_hit = data.line[0] > 0.5
-            fr_hit = data.line[1] > 0.5
-            fl_hit = data.line[2] > 0.5
-            rl_hit = data.line[3] > 0.5
-            
-            is_pushed_to_edge = (self.current_state == RobotState.ATK_STRIKE) and \
-                                (rr_hit or rl_hit) and \
-                                not (fr_hit or fl_hit) and \
-                                (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and \
-                                (data.dist[2] < self.STRIKE_DIST)
-
+            # Ngoại lệ Anchor Brake: đang STRIKE, chạm vạch đuôi (BL/BR), mũi sạch (FL/FR), địch chính diện trong STRIKE_DIST
+            is_pushed_to_edge = (
+                self.current_state == RobotState.ATK_STRIKE and
+                (data.line[2] <= self.TCRT_EDGE_TH or data.line[3] <= self.TCRT_EDGE_TH) and
+                (data.line[0] > self.TCRT_EDGE_TH and data.line[1] > self.TCRT_EDGE_TH) and
+                (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and
+                (data.dist[0] < self.STRIKE_DIST)
+            )
             if is_pushed_to_edge:
-                # KHÔNG LÀM GÌ CẢ Ở ĐÂY. 
-                # Bỏ qua Edge Avoid để nhường quyền cho Anchor Brake bên trong STATE_ATK_STRIKE tự xử lý.
                 pass
-            elif self.current_state not in [RobotState.DEF_EDGE_AVOID, RobotState.DEF_LAST_STAND]:
-                # Nếu đang đâm thẳng mà chạm vạch mũi -> Tăng bộ đếm Kamikaze
+            elif self.current_state not in (RobotState.DEF_EDGE_AVOID, RobotState.DEF_LAST_STAND):
                 if self.current_state == RobotState.ATK_STRIKE:
                     self.strike_edge_count += 1
-                    
                     if self.strike_edge_count >= 5:
                         self.edge_ignore_start = self.current_time
                         self.should_ignore_edge = True
-                # Nếu đang lảng vảng đi tìm hoặc recover mà dẫm vạch thì reset đếm
-                elif self.current_state not in [RobotState.ATK_LOCK, RobotState.ATK_DELAY_RUSH]:
+                elif self.current_state not in (RobotState.ATK_LOCK, RobotState.ATK_DELAY_RUSH):
                     self.strike_edge_count = 0
 
-                # Nếu chưa đủ điều kiện khô máu thì vẫn vào né vạch bình thường
                 if not self.should_ignore_edge:
                     self._enter_state(RobotState.DEF_EDGE_AVOID)
 
-        elif data.impactDetected and not is_self_jerk and \
-             self.current_state not in [RobotState.ATK_STRIKE, RobotState.ATK_LIFT,
-                                        RobotState.DEF_REAR_GUARD,
-                                        RobotState.DEF_SIDE_GUARD]:
+        # ƯU TIÊN 4: Bị đâm mạnh
+        elif (data.impactDetected and not is_self_jerk and
+              self.current_state not in (RobotState.ATK_STRIKE, RobotState.ATK_LIFT,
+                                         RobotState.DEF_REAR_GUARD, RobotState.DEF_SIDE_GUARD)):
             blind_hit = all(d > self.WARN_DIST for d in data.dist)
-            side_hit  = (data.dist[0] < self.DIST_CLOSE or data.dist[4] < self.DIST_CLOSE)
+            side_hit  = (data.dist[3] < self.DIST_CLOSE or data.dist[4] < self.DIST_CLOSE)
             if blind_hit:
                 self._enter_state(RobotState.DEF_REAR_GUARD)
             elif side_hit and self.current_state == RobotState.SEARCH_ENEMY:
                 self._enter_state(RobotState.DEF_SIDE_GUARD)
-            elif data.dist[2] < self.DIST_CLOSE or data.dist[1] < self.DIST_CLOSE or data.dist[3] < self.DIST_CLOSE:
+            elif (data.dist[0] < self.DIST_CLOSE or
+                  data.dist[1] < self.DIST_CLOSE or
+                  data.dist[2] < self.DIST_CLOSE):
                 self._enter_state(RobotState.ATK_STRIKE)
 
-        return original_state != self.current_state
+        return False
 
     def _enter_state(self, new_state):
-        if self.current_state == new_state:
-            return False
-
-        # Thời gian tối thiểu giữ 1 state (MIN_STT_TIME trong C++)
-        MIN_STT_TIME = 50.0 
-
-        # Danh sách các trạng thái khẩn cấp được phép ngắt ngang lập tức
         emergency_states = (
             RobotState.DEF_LAST_STAND,
             RobotState.DEF_EDGE_AVOID,
             RobotState.DEF_ANTI_LIFT,
-            RobotState.REC_RECOVER
+            RobotState.REC_RECOVER,
+            RobotState.CALIBRATION,
         )
-
-        # --- LỌC NHIỄU (DEBOUNCE) STATE ---
         if new_state not in emergency_states:
-            if (self.current_time - self.state_start_time) < MIN_STT_TIME:
-                return False  # Từ chối chuyển state
+            if (self.current_time - self.state_start_time) < self.MIN_STT_TIME:
+                return False
 
-        # --- THỰC THI CHUYỂN STATE ---
-        self.previous_state   = self.current_state
-        self.current_state    = new_state
-        self.state_start_time = self.current_time
+        self.previous_state     = self.current_state
+        self.current_state      = new_state
+        self.state_start_time   = self.current_time
+        self.state_just_entered = True
         return True
 
-    def _run_current_state(self):
-        method = getattr(self, f"_state_{self.current_state}", self._state_unknown)
-        return method()
+    def _get_mode_angle(self):
+        """Tìm góc phổ biến nhất theo bucket ANGLE_BIN_RES (getModeAngle trong FSMTask.cpp)"""
+        max_count = 0
+        mode_val = 999.0
+        buckets = [int(a / self.ANGLE_BIN_RES) for a in self.angle_histogram]
+        for i in range(self.HIST_SIZE):
+            if self.angle_histogram[i] == 999.0:
+                continue
+            count = sum(1 for j in range(self.HIST_SIZE) if buckets[j] == buckets[i])
+            if count > max_count:
+                max_count = count
+                mode_val = self.angle_histogram[i]
+        return mode_val
 
-    # ==========================================================
-    # STATE IMPLEMENTATIONS (Chuyển đổi từ FSMTask.cpp)
-    # ==========================================================
+    def _run_current_state(self, lost_duration):
+        s = self.current_state
+        if s == RobotState.CALIBRATION:
+            return [0, 0]
+        if s == RobotState.IDLE:
+            return self._state_idle()
+        if s == RobotState.INIT_DELAY:
+            return self._state_init_delay()
+        if s == RobotState.ATK_FIRST_FLANK:
+            return self._state_atk_first_flank()
+        if s == RobotState.DEF_EDGE_AVOID:
+            return self._state_def_edge_avoid()
+        if s == RobotState.DEF_LAST_STAND:
+            return self._state_def_last_stand()
+        if s == RobotState.DEF_ANTI_LIFT:
+            return self._state_def_anti_lift()
+        if s == RobotState.DEF_SIDE_GUARD:
+            return self._state_def_side_guard()
+        if s == RobotState.DEF_REAR_GUARD:
+            return self._state_def_rear_guard()
+        if s == RobotState.SEARCH_ENEMY:
+            return self._state_search_enemy()
+        if s == RobotState.REC_RECOVER:
+            return self._state_rec_recover()
+        if s == RobotState.ATK_LOCK:
+            return self._state_atk_lock(lost_duration)
+        if s == RobotState.ATK_STRIKE:
+            return self._state_atk_strike()
+        if s == RobotState.ATK_STALEMATE_BRAKE:
+            return self._state_atk_stalemate_brake()
+        if s == RobotState.ATK_LIFT:
+            return self._state_atk_lift()
+        if s == RobotState.ATK_DELAY_RUSH:
+            return self._state_atk_delay_rush()
 
-    def _state_0(self):  # IDLE
-        self.has_first_flanked = False
-        self.super_brake_count = 0
-        self.has_confirmed_first_strike = False
+        self._enter_state(RobotState.SEARCH_ENEMY)
         return [0, 0]
 
-    def _state_1(self):  # INIT_DELAY
+    # ==========================================================
+    # STATE IMPLEMENTATIONS (1-1 với FSMTask.cpp)
+    # ==========================================================
+    def _state_idle(self):
         data = self.sys_data
-        pwm_out = [0, 0]
-        
-        target_angle = data.enemy_angle if not data.isTargetLost else 999.0
+        if self.state_just_entered:
+            self.angle_histogram = [999.0] * self.HIST_SIZE
+            self.hist_idx = 0
+        self.has_first_flanked = False
+        self.super_brake_count = 0
+        self.forced_brake_count = 0
+        self.has_confirmed_first_strike = False
+        if not data.isTargetLost:
+            self.angle_histogram[self.hist_idx] = data.enemy_angle
+            self.hist_idx = (self.hist_idx + 1) % self.HIST_SIZE
+        return [0, 0]
 
-        # NẾU LÀ LẦN ĐẦU TIÊN VÀ NHÌN THẤY ĐỊCH -> KÍCH HOẠT FIRST FLANK
-        if not self.has_first_flanked and target_angle != 999.0:
-            if self._enter_state(RobotState.ATK_FIRST_FLANK):
-                self.stored_first_angle = target_angle
-                self.has_first_flanked = True
+    def _state_init_delay(self):
+        data = self.sys_data
+        if not data.isTargetLost:
+            self.angle_histogram[self.hist_idx] = data.enemy_angle
+            self.hist_idx = (self.hist_idx + 1) % self.HIST_SIZE
         else:
-            if data.dist[2] < self.CONF_ENY:
+            if all(d > self.DIST_BLIND for d in data.dist):
+                self.angle_histogram[self.hist_idx] = 180.0
+                self.hist_idx = (self.hist_idx + 1) % self.HIST_SIZE
+
+        if (self.current_time - self.state_start_time) >= self.START_DELAY_MS:
+            # Nếu start_delay_ms == 0 ở frame đầu, dùng ngay góc vừa ghi nhận
+            target_angle = self._get_mode_angle()
+            if target_angle == 999.0 and not data.isTargetLost:
+                target_angle = data.enemy_angle
+
+            # Đảm bảo không bị MIN_STT_TIME chặn chuyển state ngay đầu trận khi START_DELAY_MS < MIN_STT_TIME
+            if self.START_DELAY_MS < self.MIN_STT_TIME:
+                self.state_start_time = self.current_time - self.MIN_STT_TIME
+
+            if not self.has_first_flanked and target_angle != 999.0:
+                self.stored_first_angle = target_angle
+                if self._enter_state(RobotState.ATK_FIRST_FLANK):
+                    self.has_first_flanked = True
+            elif data.dist[0] < self.CONF_ENY:
                 self._enter_state(RobotState.ATK_LOCK)
-            elif (data.dist[1] < self.CONF_ENY or data.dist[3] < self.CONF_ENY or
-                  data.dist[0] < self.CONF_ENY or data.dist[4] < self.CONF_ENY):
+            elif any(data.dist[i] < self.CONF_ENY for i in (1, 2, 3, 4)):
                 self._enter_state(RobotState.ATK_LOCK)
             else:
                 self._enter_state(RobotState.SEARCH_ENEMY)
-            
-        return pwm_out
 
-    def _state_17(self):  # ATK_FIRST_FLANK
-        # --- KAIZEN: KHỬ MAGIC NUMBERS ---
-        ANGLE_UNKNOWN = 999.0
-        ANGLE_FRONT_TH = 15.0 
-        ANGLE_DIAG_TH = 60.0  
-        
-        # TĂNG MẠNH THỜI GIAN ĐỂ XE KỊP DI CHUYỂN
-        BLIND_TIME_MS      = 233   # Thời gian mù ân hạn chống nhiễu ToF
-        TIME_PIVOT_45      = 60   # Thời gian vả mâm 45 độ
-        TIME_RUSH_BLIND    = 400   # Thời gian càn quét điểm mù (Scenario 2)
-        TIME_RUSH_STRAIGHT = 350   # Thời gian phi thẳng sau khi né (Scenario 1, 3)
-        TIME_RUSH_END = TIME_PIVOT_45 + TIME_RUSH_STRAIGHT
+        return [0, 0]
+
+    def _state_atk_first_flank(self):
+        ANGLE_UNKNOWN      = 999.0
+        ANGLE_FRONT_TH     = 15.0
+        ANGLE_DIAG_TH      = 60.0
+        BLIND_TIME_MS      = 233.0
+        TIME_PIVOT_45      = 60.0
+        TIME_RUSH_BLIND    = 400.0
+        TIME_RUSH_STRAIGHT = 350.0
 
         data = self.sys_data
         elapsed = self.current_time - self.state_start_time
 
-        # ENTRY ACTION: Phân loại 4 trường hợp chiến thuật khi vừa bước vào State
         if self.state_just_entered:
             if self.stored_first_angle == ANGLE_UNKNOWN:
-                self.flank_scenario = 4  # Mù hoàn toàn
+                self.flank_scenario = 4
             elif abs(self.stored_first_angle) <= ANGLE_FRONT_TH:
-                self.flank_scenario = 1  # Chính diện
+                self.flank_scenario = 1
                 self.first_flank_turn_dir = 1 if np.random.rand() > 0.5 else -1
             elif abs(self.stored_first_angle) <= ANGLE_DIAG_TH:
-                self.flank_scenario = 2  # Góc chéo
+                self.flank_scenario = 2
                 self.first_flank_turn_dir = -1 if self.stored_first_angle < 0 else 1
             else:
-                self.flank_scenario = 3  # Ngang sườn
+                self.flank_scenario = 3
                 self.first_flank_turn_dir = -1 if self.stored_first_angle < 0 else 1
 
-        # 1. GLOBAL SAFETY (Early Exit)
+        # 1. Global Safety Early Exit
         if data.edgeDetect and not self.should_ignore_edge:
             self._enter_state(RobotState.DEF_EDGE_AVOID)
-            return [0, 0]
+            return None
 
-        # 2. TRIGGER NGẮT KHẨN CẤP (Đã siết lại dung sai)
+        # 2. Trigger ngắt khẩn cấp sau BLIND_TIME_MS
         if elapsed > BLIND_TIME_MS:
-            # Rút mốc Bailout xuống 35cm (350mm). 
-            # Địch phải thực sự sát mặt mới bỏ dở đòn lách để đâm.
-            if data.dist[2] < 35.0:
+            if data.dist[0] < 350:
                 self._enter_state(RobotState.ATK_STRIKE)
-                return [self.PWM_MAX, self.PWM_MAX]
-            # Các mắt hông cũng phải ép cực gần (30cm) mới được hoảng loạn
-            # Python: dist[1]=FR, dist[3]=FL, dist[0]=Side-R, dist[4]=Side-L
-            elif (data.dist[1] < 45.0 or data.dist[3] < 45.0 or
-                  data.dist[0] < 45.0 or data.dist[4] < 45.0):
+                return None
+            elif any(data.dist[i] < 450 for i in (1, 2, 3, 4)):
                 self._enter_state(RobotState.ATK_LOCK)
-                return [0, 0]
+                return None
 
-        # 3. THỰC THI 4 KỊCH BẢN ĐỘNG HỌC
+        # 3. 4 kịch bản động học
         td = self.first_flank_turn_dir
-        pwm_out = [0, 0]
-
-        if self.flank_scenario == 1:
-            # TRƯỜNG HỢP 1: d0 = min -> Trượt chéo góc 45 độ rồi đi thẳng
+        if self.flank_scenario in (1, 3):
             if elapsed < TIME_PIVOT_45:
-                pwm_out = [self.PWM_MAX * td, -self.PWM_MAX * td]
-            elif elapsed < TIME_RUSH_END:
-                pwm_out = [self.PWM_MAX, self.PWM_MAX]
+                return [self.PWM_MAX * td, -self.PWM_MAX * td]
+            elif elapsed < (TIME_PIVOT_45 + TIME_RUSH_STRAIGHT):
+                return [self.PWM_MAX, self.PWM_MAX]
             else:
                 self._enter_state(RobotState.ATK_LOCK)
-
+                return None
         elif self.flank_scenario == 2:
-            # TRƯỜNG HỢP 2: +-45 độ = min -> Lao thẳng càn quét điểm mù
             if elapsed < TIME_RUSH_BLIND:
-                pwm_out = [self.PWM_MAX, self.PWM_MAX]
+                return [self.PWM_MAX, self.PWM_MAX]
             else:
                 self._enter_state(RobotState.ATK_LOCK)
-
-        elif self.flank_scenario == 3:
-            # TRƯỜNG HỢP 3: +-90 độ = min -> Xoay kịch sàn 45 độ rồi phi thẳng
-            if elapsed < TIME_PIVOT_45:
-                pwm_out = [self.PWM_MAX * td, -self.PWM_MAX * td]
-            elif elapsed < TIME_RUSH_END:
-                pwm_out = [self.PWM_MAX, self.PWM_MAX]
-            else:
-                self._enter_state(RobotState.ATK_LOCK)
-
+                return None
         else:
-            # TRƯỜNG HỢP 4: Cả 5 ToF mù -> Chuyển Search quét vòng
+            self._enter_state(RobotState.SEARCH_ENEMY)
+            return None
+
+    def _state_def_edge_avoid(self):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+        pwm_out = None
+
+        if self.state_just_entered:
+            self.edge_clear_time = 0.0
+
+        ignore_front = data.pitch > self.PITCH_TH
+        ignore_rear  = data.pitch < -self.PITCH_TH
+
+        edge_FL = (not ignore_front) and (data.line[0] <= self.TCRT_EDGE_TH)
+        edge_FR = (not ignore_front) and (data.line[1] <= self.TCRT_EDGE_TH)
+        edge_BL = (not ignore_rear)  and (data.line[2] <= self.TCRT_EDGE_TH)
+        edge_BR = (not ignore_rear)  and (data.line[3] <= self.TCRT_EDGE_TH)
+
+        if data.edgeDetect:
+            self.edge_clear_time = 0.0
+
+            # CẤP ĐỘ 1: MATADOR DODGE (chỉ lùi né khi VẠCH TRƯỚC dẫm mép)
+            if (edge_FL or edge_FR) and (data.dist[0] < self.WARN_DIST or data.closingFast):
+                if edge_FL:
+                    esc_l, esc_r = -self.PWM_MED, -self.PWM_MAX
+                else:
+                    esc_l, esc_r = -self.PWM_MAX, -self.PWM_MED
+            # CẤP ĐỘ 2: Giẫm 3-4 mắt
+            elif (edge_FL and edge_FR and edge_BL) or (edge_FL and edge_FR and edge_BR):
+                esc_l, esc_r = -self.PWM_MAX, -self.PWM_MAX
+            elif (edge_BL and edge_BR and edge_FL) or (edge_BL and edge_BR and edge_FR):
+                esc_l, esc_r = self.PWM_MAX, self.PWM_MAX
+            # CẤP ĐỘ 3: Thoát hiểm cơ bản (đúng từng cặp bánh như FSMTask.cpp)
+            else:
+                if   edge_FL and edge_FR: esc_l, esc_r = -self.PWM_MAX, -self.PWM_MAX
+                elif edge_BL and edge_BR: esc_l, esc_r =  self.PWM_MAX,  self.PWM_MAX
+                elif edge_FL and edge_BR: esc_l, esc_r = -self.PWM_MAX, -self.PWM_MED
+                elif edge_FR and edge_BL: esc_l, esc_r = -self.PWM_MED, -self.PWM_MAX
+                elif edge_FL:             esc_l, esc_r = -self.PWM_HIGH, -self.PWM_MAX
+                elif edge_FR:             esc_l, esc_r = -self.PWM_MAX, -self.PWM_HIGH
+                elif edge_BL:             esc_l, esc_r =  self.PWM_HIGH,  self.PWM_MAX
+                elif edge_BR:             esc_l, esc_r =  self.PWM_MAX,  self.PWM_HIGH
+                else:                     esc_l, esc_r = -self.PWM_MAX, -self.PWM_MAX
+
+            self.edge_last_esc_l = esc_l
+            self.edge_last_esc_r = esc_r
+            pwm_out = [esc_l, esc_r]
+        else:
+            if self.edge_clear_time == 0.0:
+                self.edge_clear_time = self.current_time
+            time_since_clear = self.current_time - self.edge_clear_time
+
+            if data.dist[0] < self.WARN_DIST:
+                self._enter_state(RobotState.ATK_STRIKE)
+                return None
+
+            if time_since_clear < 200.0:
+                if self.edge_last_esc_l < self.edge_last_esc_r:
+                    pwm_out = [-self.PWM_MAX, self.PWM_MAX]
+                elif self.edge_last_esc_l > self.edge_last_esc_r:
+                    pwm_out = [self.PWM_MAX, -self.PWM_MAX]
+                else:
+                    pwm_out = [self.PWM_MAX, -self.PWM_MAX]
+            else:
+                self._enter_state(RobotState.REC_RECOVER)
+
+        # Ngắt khẩn cấp khi bị đâm trong lúc né vạch
+        if elapsed > 80.0 and data.impactDetected:
+            self._enter_state(RobotState.ATK_STRIKE)
+            return pwm_out
+
+        # Timeout chống kẹt
+        if elapsed > 600.0:
             self._enter_state(RobotState.SEARCH_ENEMY)
 
         return pwm_out
 
-    def _state_2(self):  # ATK_STRIKE
+    def _state_def_last_stand(self):
         data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
 
-        # Khai báo các biến đếm tĩnh (static variables) nếu chưa tồn tại
-        if not hasattr(self, 'pushed_back_start'):
-            self.pushed_back_start = 0
-        if not hasattr(self, 'continuous_v0_start'):
-            self.continuous_v0_start = 0
-        if not hasattr(self, 'rear_safe_timer'):
-            self.rear_safe_timer = 0
-        if not hasattr(self, 'edge_anchor_active'):
-            self.edge_anchor_active = False
-
-        # ---------------------------------------------------------
-        # NEW LOGIC: ANCHOR BRAKE TẠI MÉP VỰC (WORM GEAR LOCK)
-        # ---------------------------------------------------------
-        REAR_SAFE_TIMEOUT = 150
-
-        # Đọc cảm biến line sau kết hợp điều kiện góc chính diện VÀ khoảng cách d0 nằm trong STRIKE_DIST
-        # Python SumoEnv: [0]=RR, [3]=RL. Trắng > 0.5. C++ dist[0] maps to Python dist[2]
-        rear_on_edge = ((data.line[0] > 0.5) or (data.line[3] > 0.5)) and \
-                       (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and \
-                       (data.dist[2] < self.STRIKE_DIST)
-
-        if rear_on_edge:
-            self.edge_anchor_active = True
-            self.rear_safe_timer = 0  # Đang đè vạch thì liên tục reset đồng hồ an toàn
-
-        if self.edge_anchor_active:
-            if not rear_on_edge:
-                if self.rear_safe_timer == 0:
-                    self.rear_safe_timer = self.current_time
-
-                # Nếu đuôi xe đã sạch vạch liên tục trong 150ms -> Thoát mỏ neo, húc tiếp!
-                if (self.current_time - self.rear_safe_timer) >= REAR_SAFE_TIMEOUT:
-                    self.edge_anchor_active = False
-            
-            # QUAN TRỌNG: Ngắt luồng tại đây, không cho phép chạy các lệnh xả PWM phía dưới
-            if self.edge_anchor_active:
-                return [0, 0]  # Khoá cứng bánh răng trục vít
-        # ---------------------------------------------------------
-
-        # Reset cờ khi vừa bước vào State
-        if self.state_just_entered:
-            self.abs_strike_start = self.current_time
-            self.pushed_back_start = 0  # Đặt lại mốc thời gian lùi
-            self.continuous_v0_start = 0
-            self.edge_anchor_active = False # Reset mỏ neo nếu bị đẩy sang state khác rồi quay lại
-            
-        abs_elapsed = self.current_time - self.abs_strike_start
-
-        # 0. THEO DÕI VÀ BYPASS KHẨN CẤP NẾU BỊ ĐẨY LÙI THỰC TẾ (imu_v_x < -50 mm/s)
-        if data.imu_v_x < -50.0:
-            if self.pushed_back_start == 0:
-                self.pushed_back_start = self.current_time
-        else:
-            self.pushed_back_start = 0
-            
-        # Cắt cầu dao: Nếu bị cày lùi liên tục 100ms -> Bỏ qua toàn bộ timer, Force Brake!
-        if self.pushed_back_start > 0 and (self.current_time - self.pushed_back_start) > 100:
-            self.forced_brake_count += 1
-            self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
-            return [0, 0]
-
-        if not self.has_confirmed_first_strike:
-            if data.impactDetected or (data.accelX * 10.0) < -0.15:
-                self.has_confirmed_first_strike = True
-                self.abs_strike_start = self.current_time
-                abs_elapsed = 0
-            elif elapsed > 7000:
-                self.has_confirmed_first_strike = True
-                self.abs_strike_start = self.current_time
-                abs_elapsed = 0
-            else:
-                abs_elapsed = 0
-                if data.isTargetLost and elapsed > 1500:
-                    self.has_confirmed_first_strike = True
-                    self._enter_state(RobotState.SEARCH_ENEMY)
-                    return [0, 0]
-
-        # TIMEOUT 3S GIẬT NHẢ THOÁT ĐÈ TRẬN ĐẤU
-        if abs_elapsed > 3000:
-            if abs_elapsed < 4100:
-                return [-self.PWM_MAX, -self.PWM_MAX]
-            elif abs_elapsed < 4200:
-                return [self.PWM_MAX, self.PWM_MAX]
-            else:
-                self.forced_brake_count += 1
-                self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
-                return [0, 0]
-
-        # 1. NGẮT ĐÒN KHI MẤT DẤU TUYỆT ĐỐI (Lọc nhiễu ToF 80ms)
-        if data.isTargetLost and elapsed > 80:
-            self._enter_state(RobotState.DEF_REAR_GUARD)
-            return [0, 0]
-
-        # 2. ĐIỀU HƯỚNG CHỦ ĐỘNG CƯỜNG ĐỘ CAO (High-Torque Active Homing)
-        err_angle = data.enemy_angle
-        pwm_out = [0, 0]
-        
-        # Thu hẹp vùng mù xuống +-7 độ
-        if abs(err_angle) <= 7.0:
+        if data.pitch < -self.PITCH_TH:
+            pwm_out = [-self.PWM_MAX, -self.PWM_MAX]
+        elif data.pitch > self.PITCH_TH:
             pwm_out = [self.PWM_MAX, self.PWM_MAX]
+        elif data.roll < -self.PITCH_TH:
+            pwm_out = [-self.PWM_LOW, -self.PWM_MAX]
+        elif data.roll > self.PITCH_TH:
+            pwm_out = [-self.PWM_MAX, -self.PWM_LOW]
         else:
-            # Ép tâm kịch liệt với Gain 4.5
-            steer = int(max(0.0, min(185.0, abs(err_angle) * 4.5)))
-            if err_angle > 0:
-                pwm_out = [self.PWM_MAX, self.PWM_MAX - steer]
-            else:
-                pwm_out = [self.PWM_MAX - steer, self.PWM_MAX]
+            pwm_out = [-200, -200]
 
-        # 3. CỬA SỔ TRƯỢT GÓC (Slipped Window) - NỚI RỘNG ĐỂ KHÔNG BAILOUT SỚM
-        if elapsed > 200:
-            if abs(err_angle) > 45.0:
-                if data.dist[2] < self.STRIKE_DIST: 
-                    self.forced_brake_count += 1
-                    self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
-                    return [0, 0]
-                else:
-                    self._enter_state(RobotState.ATK_LOCK)
-                    self.failed_strike_count += 1
-                    return pwm_out
+        if self.state_just_entered:
+            self.last_stand_stable_time = 0.0
 
-        # (ĐÃ XÓA KHỐI 3.5 BỊ ĐẨY LÙI BẰNG IMU CŨ TẠI ĐÂY)
-
-        # 3.8 ĐÒN CÀY XOẮN CHẺ NÊM ÁP SÁT (Aggressive Offensive Grind)
-        if data.dist[2] < self.DIST_CLOSE and (data.pitch > 2.5 or (data.accelX * 10.0) < -0.2) and data.pitch < self.PITCH_TH:
-            inner_grind_pwm = self.PWM_PIVOT if abs(err_angle) > 30.0 else 75
-            if data.enemy_angle > 0:
-                return [self.PWM_MAX, inner_grind_pwm]
-            else:
-                return [inner_grind_pwm, self.PWM_MAX]
-
-        # --- TRACKING ĐÀ TIẾN LIÊN TỤC THEO LỆNH (v_0 > 0.15 m/s) ---
-        if data.v_0 > 0.15:
-            if self.continuous_v0_start == 0:
-                self.continuous_v0_start = self.current_time
+        if abs(data.pitch) <= 5.0 and abs(data.roll) <= 5.0 and not data.fallOut:
+            if self.last_stand_stable_time == 0.0:
+                self.last_stand_stable_time = self.current_time
+            if (self.current_time - self.last_stand_stable_time) >= 100.0:
+                self._enter_state(RobotState.REC_RECOVER)
+                self.last_stand_stable_time = 0.0
         else:
-            self.continuous_v0_start = 0
-
-        # TIMEOUT BẾ TẮC THỰC SỰ CHỜ PHANH HOẶC LAO TIẾP
-        if elapsed > 1200:
-            has_continuous_v0 = (self.continuous_v0_start > 0 and (self.current_time - self.continuous_v0_start) > 150)
-
-            if has_continuous_v0 or (data.accelX * 10.0) > 0.1:
-                self.state_start_time = self.current_time - 500.0
-            else:
-                if data.v_e < 0.05:
-                    self.failed_strike_count += 1
-                self.forced_brake_count += 1
-                self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
-                return [0, 0]
+            self.last_stand_stable_time = 0.0
 
         return pwm_out
-    def _state_6(self):  # ATK_LOCK
+
+    def _state_def_anti_lift(self):
         data = self.sys_data
         elapsed = self.current_time - self.state_start_time
-        
+
+        if self.state_just_entered:
+            self.anti_lift_base_pwm = -self.PWM_MAX if data.liftedFront else self.PWM_MAX
+            self.anti_lift_safe_time = 0.0
+
+        escape_pwm = self.anti_lift_base_pwm
+
+        # 1. Tự cứu mạng chống rớt đài oan
+        if escape_pwm < 0 and (data.line[2] <= self.TCRT_EDGE_TH or data.line[3] <= self.TCRT_EDGE_TH):
+            escape_pwm = self.PWM_MAX
+        elif escape_pwm > 0 and (data.line[0] <= self.TCRT_EDGE_TH or data.line[1] <= self.TCRT_EDGE_TH):
+            escape_pwm = -self.PWM_MAX
+
+        # 2. Kịch bản thoát gầm cường độ cao (0-150ms, 150-500ms 50ms/pha 255 vs 100, >500ms vặn xoắn)
+        if elapsed < 150.0:
+            pwm_out = [escape_pwm, escape_pwm]
+        elif elapsed < 500.0:
+            phase = int((elapsed - 150.0) / 50.0) % 2
+            weak_pwm = 100 if escape_pwm > 0 else -100
+            pwm_out = [escape_pwm, weak_pwm] if phase == 0 else [weak_pwm, escape_pwm]
+        else:
+            pwm_out = [escape_pwm, -escape_pwm]
+
+        # 3. Điều kiện thoát khi hạ sàn ổn định 150ms
+        if not data.liftedFront and not data.liftedRear and abs(data.pitch) <= 5.0 and abs(data.roll) <= 5.0:
+            if self.anti_lift_safe_time == 0.0:
+                self.anti_lift_safe_time = self.current_time
+            if (self.current_time - self.anti_lift_safe_time) > 150.0:
+                self._enter_state(RobotState.REC_RECOVER)
+                self.anti_lift_safe_time = 0.0
+        else:
+            self.anti_lift_safe_time = 0.0
+
+        # 4. Timeout xuống LAST_STAND sau 800ms
+        if elapsed > 800.0:
+            self._enter_state(RobotState.DEF_LAST_STAND)
+
+        return pwm_out
+
+    def _state_def_side_guard(self):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+
+        if self.state_just_entered:
+            self.side_guard_turn_dir = -1 if (data.enemy_angle < 0.0 or data.dist[3] < data.dist[4]) else 1
+
+        if data.edgeDetect and not self.should_ignore_edge:
+            self._enter_state(RobotState.DEF_EDGE_AVOID)
+            return None
+
+        pwm_out = [self.PWM_MAX * self.side_guard_turn_dir, -self.PWM_MAX * self.side_guard_turn_dir]
+
+        if data.dist[0] < self.WARN_DIST:
+            self._enter_state(RobotState.ATK_STRIKE)
+        elif elapsed > 400.0:
+            self._enter_state(RobotState.SEARCH_ENEMY)
+
+        return pwm_out
+
+    def _state_def_rear_guard(self):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+
+        if self.state_just_entered:
+            self.rear_guard_turn_dir = -1 if data.enemy_angle < 0.0 else 1
+            self.rear_guard_start_yaw = data.yaw
+
+        # 1. Phản xạ sớm khi mắt trước thấy địch
+        if data.dist[0] < self.WARN_DIST:
+            self._enter_state(RobotState.ATK_LOCK)
+            return None
+
+        # 2. Pivot tại chỗ cho đến khi xoay đủ 180° theo Gyro Yaw liên tục
+        if abs(data.yaw - self.rear_guard_start_yaw) < 180.0:
+            if elapsed > 800.0:
+                self._enter_state(RobotState.REC_RECOVER)
+            return [self.PWM_MAX * self.rear_guard_turn_dir, -self.PWM_MAX * self.rear_guard_turn_dir]
+        else:
+            if any(data.dist[i] < self.CONF_ENY for i in (1, 2, 3, 4)):
+                self._enter_state(RobotState.ATK_LOCK)
+            else:
+                self._enter_state(RobotState.SEARCH_ENEMY)
+            return None
+
+    def _state_search_enemy(self):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+
+        if self.state_just_entered:
+            self.search_dir = -1 if data.enemy_angle < 0.0 else 1
+
+        # Phản xạ săn đuôi khi mù hoàn toàn
+        if data.isTargetLost and self.previous_state != RobotState.DEF_REAR_GUARD:
+            if self.previous_state in (RobotState.ATK_LOCK, RobotState.ATK_STRIKE):
+                self._enter_state(RobotState.DEF_REAR_GUARD)
+                return None
+            elif elapsed > 150.0:
+                self._enter_state(RobotState.DEF_REAR_GUARD)
+                return None
+
+        # Quét xoay ốc
+        if elapsed < 600.0:
+            pwm_out = [150 * self.search_dir, -150 * self.search_dir]
+        elif elapsed < 1500.0:
+            pwm_out = [200 * self.search_dir, 50 * self.search_dir]
+        else:
+            self.search_dir = -self.search_dir
+            self.state_start_time = self.current_time
+            pwm_out = None
+
+        # Tìm thấy mục tiêu trước mặt
+        if data.dist[0] < self.CONF_ENY:
+            if any(data.dist[i] < self.WARN_DIST for i in (1, 2, 3, 4)):
+                self._enter_state(RobotState.ATK_LOCK)
+            elif data.dist[0] <= self.WARN_DIST or data.closingFast:
+                self._enter_state(RobotState.ATK_STRIKE)
+            else:
+                self._enter_state(RobotState.ATK_LOCK)
+
+        return pwm_out
+
+    def _state_rec_recover(self):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+
+        if self.state_just_entered:
+            if data.isTargetLost:
+                self.recover_turn_dir = 1 if np.random.rand() > 0.5 else -1
+            else:
+                self.recover_turn_dir = -1 if data.enemy_angle < 0.0 else 1
+
+        # 1. Early Exit 1: Bị đâm -> bật lại STRIKE
+        if elapsed > 50.0 and data.impactDetected:
+            self._enter_state(RobotState.ATK_STRIKE)
+            return None
+
+        # 2. Early Exit 2: Đạp vạch -> AVOID
+        if data.edgeDetect and not self.should_ignore_edge:
+            self._enter_state(RobotState.DEF_EDGE_AVOID)
+            return None
+
+        # 3. Early Exit 3: Thấy địch sau 50ms -> LOCK
+        if elapsed > 50.0:
+            if data.dist[0] < self.WARN_DIST:
+                self._enter_state(RobotState.ATK_LOCK)
+                return None
+            elif any(data.dist[i] < self.WARN_DIST for i in (1, 2, 3, 4)):
+                self._enter_state(RobotState.ATK_LOCK)
+                return None
+
+        # 4. Early Exit 4: Mù sau 150ms -> REAR_GUARD
+        if elapsed > 150.0 and data.isTargetLost:
+            self._enter_state(RobotState.DEF_REAR_GUARD)
+            return None
+
+        # 5. Kinematics bám đuổi
+        pwm_out = None
+        if elapsed < 150.0:
+            pwm_out = [self.PWM_MAX * self.recover_turn_dir, -self.PWM_MAX * self.recover_turn_dir]
+        elif elapsed < self.MAX_RECOVER_TIME:
+            if self.recover_turn_dir == 1:
+                pwm_out = [self.PWM_MAX, self.PWM_MED]
+            else:
+                pwm_out = [self.PWM_MED, self.PWM_MAX]
+
+        # 6. Timeout dự phòng
+        if elapsed >= self.MAX_RECOVER_TIME:
+            self._enter_state(RobotState.SEARCH_ENEMY)
+
+        return pwm_out
+
+    def _state_atk_lock(self, lost_duration):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+
         if self.state_just_entered:
             self.stalemate_cycles = 0
 
-        # Phản xạ khi mất dấu
+        # Mất dấu chớp nhoáng (< 200ms): giữ nguyên lệnh motor trước đó (như `break;` trong C++)
         if data.isTargetLost:
-            if self.target_lost_start_time == 0:
-                self.target_lost_start_time = self.current_time
-            lost_duration = self.current_time - self.target_lost_start_time
-            
-            if lost_duration < 200:
-                self._enter_state(RobotState.ATK_LOCK)
+            if lost_duration < 200.0:
+                return None
+            self.lock_retries += 1
+            if self.lock_retries >= self.MAX_LOCK_RETRIES:
+                self._enter_state(RobotState.SEARCH_ENEMY)
+                self.lock_retries = 0
             else:
-                self.lock_retries += 1
-                if self.lock_retries >= 3: 
-                    self._enter_state(RobotState.SEARCH_ENEMY)
-                    self.lock_retries = 0
-                else:
-                    self.state_start_time = self.current_time
+                self.state_start_time = self.current_time
             return [0, 0]
-        else:
-            self.target_lost_start_time = 0
 
-        # THOÁT KHẨN CẤP KHI GÓC QUÁ GẮT (> 60 ĐỘ)
+        # Thoát khẩn cấp khi góc quá gắt (> 60°)
         if abs(data.enemy_angle) > 60.0:
-            if data.dist[0] < self.WARN_DIST or data.dist[4] < self.WARN_DIST:
+            if data.dist[3] < self.WARN_DIST or data.dist[4] < self.WARN_DIST:
                 self._enter_state(RobotState.DEF_SIDE_GUARD)
             else:
                 self._enter_state(RobotState.SEARCH_ENEMY)
-            return [0, 0]
+            return None
 
-        # Điều hướng PID
-        angle = data.enemy_angle
-        if abs(angle) <= 5.0:  
+        # Điều hướng mục tiêu vào chính diện (KP_STEERING = 7.5, PWM_TURN_MIN = 130, PWM_HIGH = 220)
+        err_angle = data.enemy_angle
+        if abs(err_angle) <= self.ANGLE_TIGHT:
             pwm_out = [self.PWM_HIGH, self.PWM_HIGH]
         else:
-            turn_pwm = int(min(self.PWM_HIGH, max(100, abs(angle) * 3.0)))
-            forward_pwm = self.PWM_MED if abs(angle) < 25.0 else 0
-            if angle > 0: # C++: > 0 is Right -> Turn Right
+            turn_pwm = int(_constrain(abs(err_angle) * self.KP_STEERING, self.PWM_TURN_MIN, self.PWM_HIGH))
+            forward_pwm = self.PWM_MED if abs(err_angle) < self.ANGLE_FLANK else 0
+            if err_angle > 0.0:
                 pwm_out = [forward_pwm + turn_pwm, forward_pwm - turn_pwm]
-            else: # C++: < 0 is Left -> Turn Left
+            else:
                 pwm_out = [forward_pwm - turn_pwm, forward_pwm + turn_pwm]
 
-        # Phát hiện bế tắc: địch sát mặt nhưng không tiến triển (150mm = 15cm, 50mm/s = 0.05m/s)
-        if data.dist[2] < 15 and abs(data.v_e) < 0.05 and elapsed > 500:
+        # Phát hiện bế tắc: địch sát mặt nhưng không tiến triển
+        if data.dist[0] < 150 and abs(data.v_e) < 50.0 and elapsed > 500.0:
             self._enter_state(RobotState.ATK_STRIKE)
             return pwm_out
 
-        # --- TÍNH TOÁN KHOẢNG CÁCH TẤN CÔNG ĐỘNG ---
+        # Tính toán khoảng cách tấn công động
         dynamic_strike_dist = self.STRIKE_DIST
         if data.closingFast:
-            dynamic_strike_dist = 65  # cm (≈650mm)
-        elif abs(data.v_e) < 0.05:
-            dynamic_strike_dist = 35  # cm (≈350mm)
+            dynamic_strike_dist = 650
+        elif data.v_e < 50.0:
+            dynamic_strike_dist = 350
 
-        # CƠ CHẾ MỚI: BẮT BÀI ĐỊCH HỞ GÓC 45 ĐỘ (EXPOSED CORNER/FLANK)
-        # d0 -> data.dist[2], d1 -> data.dist[1], d2 -> data.dist[3]
-        # d1 và d2 > d0 + TOF_SLID_MISMATCH_TH cm
-        is_exposing_corner = (data.dist[2] < self.DIST_CORNER_SCAN_MAX) and \
-                              (data.dist[1] > data.dist[2] + self.TOF_SLID_MISMATCH_TH) and \
-                              (data.dist[3] > data.dist[2] + self.TOF_SLID_MISMATCH_TH)
+        # Kiểm tra điều kiện ra đòn
+        is_exposing_corner = (
+            data.dist[0] < self.DIST_CORNER_SCAN_MAX and
+            data.dist[1] > data.dist[0] + self.TOF_SLID_MISMATCH_TH and
+            data.dist[2] > data.dist[0] + self.TOF_SLID_MISMATCH_TH
+        )
 
-        # Kiểm tra điều kiện lao lên
-        ready_to_strike = False
-        if data.dist[2] < dynamic_strike_dist and abs(angle) <= 15.0:
-            ready_to_strike = True
-        elif is_exposing_corner:
-            ready_to_strike = True
-        elif data.dist[2] < self.DIST_CLOSE and abs(angle) > 15.0:
-            # Tuyệt đối không được STRIKE khi quá gần nhưng lệch góc nặng.
-            # Ép giữ LOCK để tiếp tục xoay người bắt lại góc thẳng.
-            self._enter_state(RobotState.ATK_LOCK)
-            return pwm_out
+        is_ready_to_strike = (
+            (data.dist[0] < dynamic_strike_dist and abs(err_angle) <= self.ANGLE_WIDE) or
+            is_exposing_corner
+        )
 
-        if ready_to_strike:
-            if not data.sideDanger:
-                if data.closingFast:
-                    self._enter_state(RobotState.ATK_DELAY_RUSH)
-                    self.lock_retries = 0
-                else:
-                    if self.failed_strike_count >= 2 or self.lock_retries >= 2:
-                        if abs(data.v_e) < 0.05:
-                            self._enter_state(RobotState.REC_RECOVER)
-                        else:
-                            self._enter_state(RobotState.ATK_STRIKE)
-                        self.failed_strike_count = 0
-                        self.lock_retries = 0
+        if is_ready_to_strike and not data.sideDanger:
+            if data.closingFast:
+                self._enter_state(RobotState.ATK_DELAY_RUSH)
+                self.lock_retries = 0
+            else:
+                if self.failed_strike_count >= 2 or self.lock_retries >= 2:
+                    if abs(data.v_e) < 50.0:
+                        self._enter_state(RobotState.REC_RECOVER)
                     else:
                         self._enter_state(RobotState.ATK_STRIKE)
-                        self.lock_retries = 0
+                    self.failed_strike_count = 0
+                    self.lock_retries = 0
+                else:
+                    self._enter_state(RobotState.ATK_STRIKE)
+                    self.lock_retries = 0
 
-        # Bổ sung: Thoát khẩn cấp sang RECOVER nếu địch hoàn toàn ở bên hông (90 độ) mà trước mặt trống
-        if data.dist[2] >= self.CONF_ENY and (data.dist[0] < self.CONF_ENY or data.dist[4] < self.CONF_ENY):
+        if data.dist[0] >= self.CONF_ENY and (data.dist[3] < self.CONF_ENY or data.dist[4] < self.CONF_ENY):
             self._enter_state(RobotState.REC_RECOVER)
-            return [0, 0]
+            return pwm_out
 
-        # Ưu tiên cao: tránh rơi khỏi sàn
-        if data.edgeDetect and not self.should_ignore_edge and data.dist[2] < self.WARN_DIST:
+        if data.edgeDetect and not self.should_ignore_edge and data.dist[0] < self.WARN_DIST:
             self._enter_state(RobotState.DEF_EDGE_AVOID)
             return pwm_out
 
-        # --- FIX 4a: DYNAMIC TIMEOUT (Ép nhịp sinh học, 200ms..700ms theo khoảng cách chuẩn hóa) ---
-        min_dist_norm = min(data.dist) / (SENSOR_MAX_DIST_M * 100.0)
-        dynamic_timeout = 200.0 + (min_dist_norm * 500.0)
-        
-        if elapsed > dynamic_timeout: 
-            if data.dist[2] < self.CONF_ENY:
+        # Timeout ATK_LOCK_TIME (250ms)
+        if elapsed > self.ATK_LOCK_TIME:
+            if data.dist[0] < self.CONF_ENY:
                 self._enter_state(RobotState.ATK_STRIKE)
             else:
                 self._enter_state(RobotState.SEARCH_ENEMY)
@@ -977,471 +1239,288 @@ class FSMAgent:
 
         return pwm_out
 
-    def _state_7(self):  # ATK_STALEMATE_BRAKE
+    def _state_atk_strike(self):
         data = self.sys_data
         elapsed = self.current_time - self.state_start_time
-        pwm_out = [0, 0]  # Phanh cứng Worm Gear
-        
-        # ENTRY ACTION: Quyết định loại phanh dựa trên lịch sử chịu đòn
+        REAR_SAFE_TIMEOUT = 150.0
+
+        # Reset toàn bộ cờ nội bộ TRƯỚC khi kiểm tra Anchor Brake (giống FSMTask.cpp)
+        if self.state_just_entered:
+            self.abs_strike_start    = self.current_time
+            self.pushed_back_start   = 0.0
+            self.continuous_vx_start = 0.0
+            self.edge_anchor_active  = False
+            self.rear_safe_timer     = 0.0
+
+        # ANCHOR BRAKE TẠI MÉP VỰC (WORM GEAR LOCK)
+        rear_on_edge = (
+            (data.line[2] <= self.TCRT_EDGE_TH or data.line[3] <= self.TCRT_EDGE_TH) and
+            (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and
+            (data.dist[0] < self.STRIKE_DIST)
+        )
+
+        if rear_on_edge:
+            self.edge_anchor_active = True
+            self.rear_safe_timer = 0.0
+
+        if self.edge_anchor_active:
+            if not rear_on_edge:
+                if self.rear_safe_timer == 0.0:
+                    self.rear_safe_timer = self.current_time
+                if (self.current_time - self.rear_safe_timer) >= REAR_SAFE_TIMEOUT:
+                    self.edge_anchor_active = False
+            return [0, 0]
+
+        # Chuyển sang ATK_LIFT nếu đã bế được địch lên lưỡi ủi
+        if data.liftDetected:
+            self._enter_state(RobotState.ATK_LIFT)
+            return None
+
+        abs_elapsed = self.current_time - self.abs_strike_start
+
+        # 0. Theo dõi bị đẩy lùi thực tế bằng IMU (imu_v_x < -50 mm/s liên tục > 100ms)
+        if data.imu_v_x < -50.0:
+            if self.pushed_back_start == 0.0:
+                self.pushed_back_start = self.current_time
+        else:
+            self.pushed_back_start = 0.0
+
+        if self.pushed_back_start > 0.0 and (self.current_time - self.pushed_back_start) > 100.0:
+            self.forced_brake_count += 1
+            self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
+            return None
+
+        if not self.has_confirmed_first_strike:
+            if data.impactDetected or data.accelX < -0.15:
+                self.has_confirmed_first_strike = True
+                self.abs_strike_start = self.current_time
+                abs_elapsed = 0.0
+            elif elapsed > 7000.0:
+                self.has_confirmed_first_strike = True
+                self.abs_strike_start = self.current_time
+                abs_elapsed = 0.0
+            else:
+                abs_elapsed = 0.0
+                if data.isTargetLost and elapsed > 1500.0:
+                    self.has_confirmed_first_strike = True
+                    self._enter_state(RobotState.SEARCH_ENEMY)
+                    return None
+
+        # Timeout 3s giật nhả thoát đè
+        if abs_elapsed > 3000.0:
+            if abs_elapsed < 4100.0:
+                return [-self.PWM_MAX, -self.PWM_MAX]
+            elif abs_elapsed < 4200.0:
+                return [self.PWM_MAX, self.PWM_MAX]
+            else:
+                self.forced_brake_count += 1
+                self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
+                return None
+
+        # 1. Ngắt đòn khi mất dấu > 80ms
+        if data.isTargetLost and elapsed > 80.0:
+            self._enter_state(RobotState.DEF_REAR_GUARD)
+            return None
+
+        # 2. High-Torque Active Homing
+        err_angle = data.enemy_angle
+        if abs(err_angle) <= 7.0:
+            pwm_out = [self.PWM_MAX, self.PWM_MAX]
+        else:
+            steer = int(_constrain(abs(err_angle) * 4.5, 0.0, 185.0))
+            if err_angle > 0.0:
+                pwm_out = [self.PWM_MAX, self.PWM_MAX - steer]
+            else:
+                pwm_out = [self.PWM_MAX - steer, self.PWM_MAX]
+
+        # 3. Cửa sổ trượt góc (> 45° sau 200ms)
+        if elapsed > 200.0:
+            if abs(err_angle) > 45.0:
+                if data.dist[0] < self.STRIKE_DIST:
+                    self.forced_brake_count += 1
+                    self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
+                else:
+                    self._enter_state(RobotState.ATK_LOCK)
+                    self.failed_strike_count += 1
+                return pwm_out
+
+        # 3.8 Đòn cày xoắn chẻ nêm áp sát (Aggressive Offensive Grind)
+        if data.dist[0] < self.DIST_CLOSE and (data.pitch > 2.5 or data.accelX < -0.2) and data.pitch < self.PITCH_TH:
+            inner_grind_pwm = self.PWM_PIVOT if abs(err_angle) > 30.0 else 75
+            if data.enemy_angle > 0.0:
+                return [self.PWM_MAX, inner_grind_pwm]
+            else:
+                return [inner_grind_pwm, self.PWM_MAX]
+
+        # Tracking đà tiến thực tế từ IMU (imu_v_x > 150 mm/s)
+        if data.imu_v_x > 150.0:
+            if self.continuous_vx_start == 0.0:
+                self.continuous_vx_start = self.current_time
+        else:
+            self.continuous_vx_start = 0.0
+
+        # Timeout bế tắc 1200ms
+        if elapsed > 1200.0:
+            has_continuous_vx = (
+                self.continuous_vx_start > 0.0 and
+                (self.current_time - self.continuous_vx_start) > 150.0
+            )
+            if has_continuous_vx or data.accelX > 0.1:
+                self.state_start_time = self.current_time - 500.0
+            else:
+                if data.v_e < 50.0:
+                    self.failed_strike_count += 1
+                self.forced_brake_count += 1
+                self._enter_state(RobotState.ATK_STALEMATE_BRAKE)
+
+        return pwm_out
+
+    def _state_atk_stalemate_brake(self):
+        data = self.sys_data
+        elapsed = self.current_time - self.state_start_time
+        pwm_out = [0, 0]
+
         if self.state_just_entered:
             if self.forced_brake_count >= 4:
                 self.is_super_brake = True
-                self.forced_brake_count = 0  # Xóa nợ cấp 1
-                self.super_brake_count += 1  # Tích lũy điểm để lên cấp 2
-                
-                if self.super_brake_count >= 4:
-                    self.is_ultra_brake = True
-                else:
-                    self.is_ultra_brake = False
+                self.forced_brake_count = 0
+                self.super_brake_count += 1
+                self.is_ultra_brake = (self.super_brake_count >= 4)
             else:
                 self.is_super_brake = False
                 self.is_ultra_brake = False
 
-        # Chọn thời gian phanh: Ultra = 30000ms, Super = 1500ms, Thường = 250ms
-        current_brake_target = 30000 if self.is_ultra_brake else (1500 if self.is_super_brake else 250)
-
-        # XẢ LỰC ÉP SỚM NẾU PHANH THƯỜNG VẪN BỊ CÀY LÙI MẠNH SAU 100ms
-        if not self.is_super_brake and not self.is_ultra_brake and elapsed > 100 and (data.accelX * 10.0) < -0.4:
+        # Xả lực ép sớm nếu phanh vẫn bị cày lùi mạnh (áp dụng cho cả Normal / Super / Ultra)
+        if data.accelX < -0.4 and elapsed > 100.0:
             self._enter_state(RobotState.ATK_STRIKE)
             return pwm_out
 
+        current_brake_target = 30000.0 if self.is_ultra_brake else (1500.0 if self.is_super_brake else 250.0)
+
         if elapsed >= current_brake_target:
             if self.is_ultra_brake:
-                self.super_brake_count = 0  # Xả đơ xong thì reset lại bộ đếm
+                self.super_brake_count = 0
                 self._enter_state(RobotState.ATK_STRIKE)
             elif self.is_super_brake:
                 self._enter_state(RobotState.ATK_STRIKE)
             else:
-                # Logic Brake chớp nhoáng 250ms nguyên bản
-                if data.dist[2] <= self.WARN_DIST and abs(data.enemy_angle) <= 15.0:
+                if data.dist[0] <= self.WARN_DIST and abs(data.enemy_angle) <= 15.0:
                     self.stalemate_cycles += 1
                     if self.stalemate_cycles >= 2:
                         self.stalemate_cycles = 0
                     self._enter_state(RobotState.ATK_STRIKE)
                 else:
-                    self.stalemate_cycles = 0 
+                    self.stalemate_cycles = 0
                     self._enter_state(RobotState.ATK_LOCK)
 
         return pwm_out
 
-    def _state_3(self):  # ATK_LIFT
-        self.forced_brake_count = 0  # Đã nhấc được địch thì xóa nợ, không tính là bị ép nữa
+    def _state_atk_lift(self):
+        self.forced_brake_count = 0
         self.super_brake_count = 0
         data = self.sys_data
         elapsed = self.current_time - self.state_start_time
-        
-        # 1. Chống tự sát: Thấy vạch trắng phải dừng nhấc và lo giữ mạng
+        pwm_out = [self.PWM_MAX, self.PWM_MAX]
+
         if data.edgeDetect and not self.should_ignore_edge:
             self._enter_state(RobotState.DEF_EDGE_AVOID)
-            return [0, 0]
+            return pwm_out
 
-        # 2. Chống kẹt / Timeout: Nếu nhấc đối thủ quá 2000ms hoặc mục tiêu bị rớt thì buông ra
-        if not data.liftDetected or elapsed > 2000:
-            if data.dist[2] < self.WARN_DIST:
+        if (not data.liftDetected) or elapsed > 2000.0:
+            if data.dist[0] < self.WARN_DIST:
                 self._enter_state(RobotState.ATK_STRIKE)
             else:
                 self._enter_state(RobotState.SEARCH_ENEMY)
-            return [0, 0]
-            
-        return [self.PWM_MAX, self.PWM_MAX]
 
-    def _state_5(self):  # ATK_DELAY_RUSH
+        return pwm_out
+
+    def _state_atk_delay_rush(self):
         data = self.sys_data
         elapsed = self.current_time - self.state_start_time
-        pwm_out = [80, 80]  # Giữ ga nhẹ
-        
-        # Ngay khi địch lọt vào 150, hoặc IMU CẢM NHẬN ĐƯỢC LỰC ÉP VẬT LÝ từ trước mặt
-        if data.dist[2] <= 15 or (data.accelX * 10.0) < -0.2 or data.impactDetected:  # 15cm ≈ 150mm
+        pwm_out = [80, 80]
+
+        if data.dist[0] <= 150 or data.accelX < -0.2 or data.impactDetected:
             self._enter_state(RobotState.ATK_STRIKE)
         elif abs(data.enemy_angle) > 20.0:
             self._enter_state(RobotState.ATK_LOCK)
-        elif data.v_e <= 0.1:  # Địch chậm lại (v_e <= 100mm/s)
+        elif data.v_e <= 100.0:
             self._enter_state(RobotState.ATK_STRIKE)
-        elif elapsed > 600:
+        elif elapsed > 600.0:
             self._enter_state(RobotState.ATK_STRIKE)
-            
-        return pwm_out
-
-    def _state_11(self):  # DEF_EDGE_AVOID
-        data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
-
-        if self.state_just_entered:
-            self.edge_avoid_clear_time = 0
-
-        # Mapping TCRT: [0]=RR, [1]=FR, [2]=FL, [3]=RL
-        ignore_front = (data.pitch >  self.PITCH_TH)
-        ignore_rear  = (data.pitch < -self.PITCH_TH)
-        
-        rr = (data.line[0] > 0.5) and not ignore_rear
-        fr = (data.line[1] > 0.5) and not ignore_front
-        fl = (data.line[2] > 0.5) and not ignore_front
-        rl = (data.line[3] > 0.5) and not ignore_rear
-
-        # ---- Tính hướng thoát (sensor-driven) ----
-        if data.edgeDetect:
-            self.edge_avoid_clear_time = 0 # Đang đạp vạch -> reset đồng hồ "sạch vạch"
-            
-            # CẤP ĐỘ 1: MATADOR DODGE — địch đang lao vào trong lúc đang ở vạch
-            if data.dist[2] < self.WARN_DIST or data.closingFast:
-                if fl or rl:
-                    self.esc_l, self.esc_r = -self.PWM_MED, -self.PWM_MAX
-                else:
-                    self.esc_l, self.esc_r = -self.PWM_MAX, -self.PWM_MED
-            # CẤP ĐỘ 2: Giẫm 3-4 mắt (Tận thế)
-            elif (fl and fr and rl) or (fl and fr and rr):
-                self.esc_l, self.esc_r = -self.PWM_MAX, -self.PWM_MAX
-            elif (rl and rr and fl) or (rl and rr and fr):
-                self.esc_l, self.esc_r = self.PWM_MAX, self.PWM_MAX
-            # CẤP ĐỘ 3: Thoát cơ bản theo góc chạm
-            else:
-                if   fl and fr: self.esc_l, self.esc_r = -self.PWM_MAX, -self.PWM_MAX
-                elif rl and rr: self.esc_l, self.esc_r =  self.PWM_MAX,  self.PWM_MAX
-                
-                # [ĐÃ FIX LỖI KINEMATICS]
-                # CỰC KỲ NGUY HIỂM - TUYỆT ĐỐI KHÔNG XOAY TẠI CHỖ
-                # Giẫm FL (Trước Trái) và RR (Sau Phải) -> Lùi bẻ mũi sang Phải, đuôi văng sang Trái.
-                # Bánh Phải lùi kịch ga (-255), bánh Trái lùi vừa (-170)
-                elif fl and rr: self.esc_l, self.esc_r = -self.PWM_MED, -self.PWM_MAX
-                
-                # Giẫm FR (Trước Phải) và RL (Sau Trái) -> Lùi bẻ mũi sang Trái, đuôi văng sang Phải.
-                # Bánh Trái lùi kịch ga (-255), bánh Phải lùi vừa (-170)
-                elif fr and rl: self.esc_l, self.esc_r = -self.PWM_MAX, -self.PWM_MED
-                
-                elif fl:        self.esc_l, self.esc_r = -self.PWM_HIGH, -self.PWM_MAX
-                elif fr:        self.esc_l, self.esc_r = -self.PWM_MAX, -self.PWM_HIGH
-                elif rl:        self.esc_l, self.esc_r =  self.PWM_HIGH,  self.PWM_MAX
-                elif rr:        self.esc_l, self.esc_r =  self.PWM_MAX,  self.PWM_HIGH
-                else:           self.esc_l, self.esc_r = -self.PWM_MAX, -self.PWM_MAX
-            
-            self.edge_avoid_last_esc_l = self.esc_l
-            self.edge_avoid_last_esc_r = self.esc_r
-            pwm_out = [self.esc_l, self.esc_r]
-            
-        else:
-            if self.edge_avoid_clear_time == 0:
-                self.edge_avoid_clear_time = self.current_time
-            time_since_clear = self.current_time - self.edge_avoid_clear_time
-
-            # PHẢN XẠ SÁT THỦ: Sạch vạch mà địch lù lù trước mặt -> Bỏ xoay, MÚC LUÔN!
-            if data.dist[2] < self.WARN_DIST:
-                self._enter_state(RobotState.ATK_STRIKE)
-                return [0, 0]
-
-            # ÉP BUỘC XOAY MÌNH (200ms) ĐỂ ĐƯA ĐẦU VÀO GIỮA SÀN ĐẤU
-            if time_since_clear < 200:
-                if self.edge_avoid_last_esc_l < self.edge_avoid_last_esc_r:
-                    pwm_out = [-self.PWM_MAX, self.PWM_MAX] # Xoay gắt trái
-                elif self.edge_avoid_last_esc_l > self.edge_avoid_last_esc_r:
-                    pwm_out = [self.PWM_MAX, -self.PWM_MAX] # Xoay gắt phải
-                else:
-                    pwm_out = [self.PWM_MAX, -self.PWM_MAX] # Đang lùi thẳng thì mặc định vả phải
-            else:
-                self._enter_state(RobotState.REC_RECOVER)
-                return [0, 0]
-
-        # Ngắt khẩn cấp khi bị đâm văng trong lúc đang né vạch
-        if elapsed > 80 and data.impactDetected:
-            self._enter_state(RobotState.ATK_STRIKE)
-            return pwm_out
-
-        # TIMEOUT FIX: Tránh lặp vô chậm hoặc lặp vô tận
-        if elapsed > 600:
-            self._enter_state(RobotState.SEARCH_ENEMY)
 
         return pwm_out
-
-    def _state_14(self):  # REC_RECOVER
-        data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
-        
-        if self.state_just_entered:
-            # Ưu tiên quay về phía vừa mất dấu, nếu mù hoàn toàn thì tung đồng xu
-            if not data.isTargetLost and data.enemy_angle < 0:
-                self.turn_dir = 1
-            elif not data.isTargetLost:
-                self.turn_dir = -1
-            else:
-                self.turn_dir = 1 if np.random.rand() > 0.5 else -1
-
-        # 1. EARLY EXIT 1: BỊ ĐÂM - LẤY CÔNG LÀM THỦ
-        # Đang recover mà bị húc -> Không nhân nhượng, tràn ga húc lại ngay
-        if elapsed > 50 and data.impactDetected:
-            self._enter_state(RobotState.ATK_STRIKE)
-            return [0, 0]
-
-        # 2. EARLY EXIT 2: ĐẠP VẠCH TRƯỚC
-        # Vì bây giờ ta liên tục lao lên, rủi ro giẫm vạch trước cao hơn vạch đuôi
-        if data.edgeDetect and not self.should_ignore_edge:
-            self._enter_state(RobotState.DEF_EDGE_AVOID)
-            return [0, 0]
-
-        # 3. EARLY EXIT 3: PHẢN XẠ CHỚP NHOÁNG (Chỉ quét sau 50ms chống nhiễu)
-        if elapsed > 50:
-            # Địch lọt vào chính diện -> Khoá mục tiêu
-            if data.dist[2] < self.WARN_DIST:
-                self._enter_state(RobotState.ATK_LOCK)
-                return [0, 0]
-            # Địch lọt vào 2 bên hông -> Khoá mục tiêu ngay
-            elif data.dist[0] < self.WARN_DIST or data.dist[1] < self.WARN_DIST or data.dist[3] < self.WARN_DIST or data.dist[4] < self.WARN_DIST:
-                self._enter_state(RobotState.ATK_LOCK)
-                return [0, 0]
-
-        # 4. EARLY EXIT 4: MÙ LÀ ĐỊCH Ở SAU LƯNG
-        # Nếu xoay gắt 150ms rồi mà ToF vẫn không thấy ai -> Khả năng cao địch bám đuôi
-        if elapsed > 150 and data.isTargetLost:
-            self._enter_state(RobotState.DEF_REAR_GUARD)
-            return [0, 0]
-
-        # 5. ĐIỀU KHIỂN MOTOR (Kinematics bám đuổi)
-        MAX_RECOVER_TIME = 800
-        
-        # Pha 1 (0 -> 150ms): Pivot tại chỗ MAX tốc độ để xé góc mù
-        if elapsed < 150:
-            pwm_out = [self.PWM_MAX * self.turn_dir, -self.PWM_MAX * self.turn_dir]
-        # Pha 2 (150ms -> MAX_RECOVER_TIME): Forward Arc - Tiến tới lượn vòng chiếm sân
-        elif elapsed < MAX_RECOVER_TIME:
-            # Vi sai: 1 bánh đẩy full ga, 1 bánh đẩy ga trung bình (150)
-            if self.turn_dir == 1:
-                pwm_out = [self.PWM_MAX, self.PWM_MED]
-            else:
-                pwm_out = [self.PWM_MED, self.PWM_MAX]
-        # 6. TIMEOUT DỰ PHÒNG
-        else:
-            self._enter_state(RobotState.SEARCH_ENEMY)
-            pwm_out = [0, 0]
-            
-        return pwm_out
-
-    def _state_15(self):  # SEARCH_ENEMY
-        data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
-
-        if self.state_just_entered:
-            self.search_dir = -1 if data.enemy_angle < 0 else 1
-
-        # ======================================================================
-        # PHẢN XẠ SĂN ĐUÔI: ĐỊCH CHẮC CHẮN Ở SAU LƯNG KHI MÙ HOÀN TOÀN
-        # ======================================================================
-        if data.isTargetLost and self.previous_state != RobotState.DEF_REAR_GUARD:
-            # KỊCH BẢN 1: Vừa rớt khỏi chuỗi TẤN CÔNG mà mất dấu ngay lập tức
-            if self.previous_state in [RobotState.ATK_LOCK, RobotState.ATK_STRIKE]:
-                self._enter_state(RobotState.DEF_REAR_GUARD)
-                return [0, 0]
-            
-            # KỊCH BẢN 2: Đang quét tìm kiếm bình thường mà hoàn toàn mù suốt 150ms
-            elif elapsed > 150:
-                self._enter_state(RobotState.DEF_REAR_GUARD)
-                return [0, 0]
-
-        # ======================================================================
-        # Hành động quét xoay ốc
-        # ======================================================================
-        if elapsed < 600:
-            pwm_out = [150 * self.search_dir, -150 * self.search_dir]
-        elif elapsed < 1500:
-            pwm_out = [200 * self.search_dir, 50 * self.search_dir]
-        else:
-            self.search_dir = -self.search_dir
-            self.state_start_time = self.current_time
-            pwm_out = [0, 0]
-
-        # ======================================================================
-        # Tìm thấy mục tiêu (Giữ nguyên phản xạ phản công)
-        # ======================================================================
-        # Map C++ dist[0] -> Python data.dist[2] (Front)
-        if data.dist[2] < self.CONF_ENY:
-            # [FIX 1]: Địch ở gần nhưng lệch tâm (d0 kết hợp với bất kỳ mắt hông nào báo đỏ)
-            if (data.dist[1] < self.WARN_DIST or data.dist[3] < self.WARN_DIST or 
-                data.dist[0] < self.WARN_DIST or data.dist[4] < self.WARN_DIST):
-                self._enter_state(RobotState.ATK_LOCK)
-            # Địch ở chính diện hoàn hảo hoặc đang rồ ga lao tới
-            elif data.dist[2] <= self.WARN_DIST or data.closingFast:
-                self._enter_state(RobotState.ATK_STRIKE)
-            # Địch ở xa
-            else:
-                self._enter_state(RobotState.ATK_LOCK)
-
-        return pwm_out
-
-    def _state_9(self):  # DEF_SIDE_GUARD
-        data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
-
-        # ENTRY ACTION: Hướng nào có địch thì chuẩn bị xoay gắt về hướng đó
-        if self.state_just_entered:
-            self.turn_dir = -1 if (data.enemy_angle < 0 or data.dist[4] < data.dist[0]) else 1
-
-        # SAFETY NET: Cắt đứt chuỗi nếu đạp vạch trắng
-        if data.edgeDetect and not self.should_ignore_edge:
-            self._enter_state(RobotState.DEF_EDGE_AVOID)
-            return [0, 0]
-
-        # Xoay đầu tại chỗ (Pivot) kịch sàn để vả mặt đối phương
-        pwm_out = [self.PWM_MAX * self.turn_dir, -self.PWM_MAX * self.turn_dir]
-
-        # PHẢN XẠ: Mắt trước (d0 -> Python dist[2]) bắt được địch -> Chuyển sang ĐÂM (STRIKE) ngay cho nhẹ đầu!
-        if data.dist[2] < self.WARN_DIST:
-            self._enter_state(RobotState.ATK_STRIKE)
-        # Timeout dự phòng: Quay 400ms mà không thấy ai (địch đã chạy) thì chuyển sang quét
-        elif elapsed > 400:
-            self._enter_state(RobotState.SEARCH_ENEMY)
-
-        return pwm_out
-
-    def _state_10(self):  # DEF_REAR_GUARD
-        data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
-
-        # ENTRY ACTION: Xác định hướng xoay để đối mặt ngay với đối thủ
-        if self.state_just_entered:
-            self.turn_dir = -1 if data.enemy_angle < 0 else 1
-            self.start_yaw = data.yaw
-
-        # 1. PHẢN XẠ SỚM: Nếu trong lúc xoay mà mắt trước (d2) đã bắt được địch
-        if data.dist[2] < self.WARN_DIST:
-            self._enter_state(RobotState.ATK_LOCK)
-            return [0, 0]
-
-        # 2. VÒNG LẶP XOAY GẮT (PIVOT TẠI CHỖ)
-        angle_diff = (data.yaw - self.start_yaw + 180) % 360 - 180
-        
-        # Theo dõi IMU để xoay cho đến khi góc lệch đạt gần 180 độ
-        if abs(angle_diff) < 175.0:
-            # Pivot tại chỗ: 1 bánh tiến full ga, 1 bánh lùi full ga
-            pwm_out = [self.PWM_MAX * self.turn_dir, -self.PWM_MAX * self.turn_dir]
-            
-            # Timeout dự phòng nếu xe bị kẹt lực ma sát với đối thủ không xoay được
-            if elapsed > 800:
-                self._enter_state(RobotState.REC_RECOVER)
-                pwm_out = [0, 0]
-            
-            return pwm_out
-        else:
-            # Đã xoay đủ 180 độ nhưng địch đã lách đi chỗ khác (hụt mặt trước)
-            if data.dist[1] < self.CONF_ENY or data.dist[3] < self.CONF_ENY or data.dist[0] < self.CONF_ENY or data.dist[4] < self.CONF_ENY:
-                self._enter_state(RobotState.ATK_LOCK)
-            else:
-                self._enter_state(RobotState.SEARCH_ENEMY)
-            return [0, 0]
-
-    def _state_12(self):  # DEF_ANTI_LIFT
-        data = self.sys_data
-        elapsed = self.current_time - self.state_start_time
-        
-        # ĐIỀU KIỆN THOÁT 1: Xe đã hạ xuống sàn thành công
-        if not data.liftedFront and not data.liftedRear and abs(data.pitch) <= 5.0 and abs(data.roll) <= 5.0:
-            if self.safe_ground_time == 0:
-                self.safe_ground_time = self.current_time
-
-            # Bắt buộc phải ổn định liên tục 150ms để lọc nhiễu giật cục của IMU
-            if self.current_time - self.safe_ground_time > 150:
-                self._enter_state(RobotState.REC_RECOVER)
-                self.safe_ground_time = 0  # Reset cờ
-                return [0, 0]
-        else:
-            self.safe_ground_time = 0  # Nếu bị hếch lên lại hoặc đang giật cục -> Hủy đếm
-            
-        # ĐIỀU KIỆN THOÁT 2 (TIMEOUT): Chết lâm sàng do bế tắc
-        if elapsed > 1200:
-            self._enter_state(RobotState.DEF_LAST_STAND)
-            return [0, 0]
-
-        # Xác định hướng thoát: hếch mũi thì LÙI (-), hếch đít thì TIẾN (+)
-        # Nếu không rõ ràng (hoặc lỗi cảm biến) thì mặc định lùi cho an toàn.
-        if data.liftedRear and not data.liftedFront:
-            escape_pwm = self.PWM_MAX
-            jiggle_pwm = 177  # Tương đương PWM_JIGGLE
-        else:
-            escape_pwm = -self.PWM_MAX
-            jiggle_pwm = -177
-
-        # ==========================================
-        # PHA THỰC THI (Timing Phases giống C++)
-        # ==========================================
-        # Phase 1 (0 - 200ms): Thúc ga mạnh nhất để cố tuột ra
-        if elapsed < 200:
-            return [escape_pwm, escape_pwm]
-            
-        # Phase 2 (200 - 800ms): Lắc lư đánh võng phá ma sát nêm
-        elif elapsed < 800:
-            # Lắc xen kẽ mỗi 100ms
-            phase = int((elapsed - 200) / 100) % 2
-            if phase == 0:
-                return [escape_pwm, jiggle_pwm]
-            else:
-                return [jiggle_pwm, escape_pwm]
-                
-        # Phase 3 (> 800ms): Xả ga đều 80% chờ thời cơ hoặc chờ rớt đài
-        else:
-            return [int(escape_pwm * 0.8), int(escape_pwm * 0.8)]
-
-    def _state_13(self):  # DEF_LAST_STAND
-        data = self.sys_data
-        
-        # Ngưỡng lật xe lấy từ C++ (PITCH_TH = 8.5)
-        PITCH_TH = 8.5 
-
-        if self.state_just_entered:
-            self.last_stand_stable_time = 0
-
-        # 1. Cơ chế vặn motor ngược chiều đổ (Counter-torque)
-        if data.pitch < -PITCH_TH:
-            pwm_out = [-self.PWM_MAX, -self.PWM_MAX]
-        elif data.pitch > PITCH_TH:
-            pwm_out = [self.PWM_MAX, self.PWM_MAX]
-        elif data.roll < -PITCH_TH:
-            pwm_out = [-self.PWM_LOW, -self.PWM_MAX]
-        elif data.roll > PITCH_TH:
-            pwm_out = [-self.PWM_MAX, -self.PWM_LOW]
-        else:
-            # Gồng cứng 2 bánh lùi nếu không rõ hướng lật (fallback)
-            pwm_out = [-200, -200]
-
-        # 2. Kiểm tra điều kiện phục hồi thăng bằng
-        if abs(data.pitch) <= 5.0 and abs(data.roll) <= 5.0 and not data.fallOut:
-            if self.last_stand_stable_time == 0:
-                self.last_stand_stable_time = self.current_time
-            elif self.current_time - self.last_stand_stable_time >= 100:
-                self._enter_state(RobotState.REC_RECOVER)
-                self.last_stand_stable_time = 0
-        else:
-            self.last_stand_stable_time = 0
-
-        return pwm_out
-
-
-        
-    def _state_unknown(self):
-        self._enter_state(RobotState.SEARCH_ENEMY)
-        return [0, 0]
 
     # ==========================================================
-    # OUTPUT CONVERSION
+    # MOTOR CONTROL (Mirror 1-1 từ MotorControl.cpp)
     # ==========================================================
-    def _convert_pwm_to_action(self, pwm_list):
-        """Normalize PWM -255..255 → action -1..1 cho SumoEnv"""
-        pwm_l, pwm_r = pwm_list
-        elapsed = self.current_time - self.state_start_time
+    def _apply_deadtime(self, speed, side):
+        DEADTIME_MS = 12.0
+        now = self.current_time
+        req_sign = 1 if speed > 0 else (-1 if speed < 0 else 0)
 
-        # --- KICKSTART (STATIC FRICTION COMPENSATOR) ---
-        # Bơm xung lực 15ms đầu tiên của mỗi State để thắng sức ỳ worm gear.
-        # Mô phỏng KICKSTART_MS trong MotorControl.cpp.
-        # MOTOR_DEADBAND = 0.31 (~PWM 79) → mọi PWM thấp hơn sẽ bị sim nuốt mất.
-        KICKSTART_MS       = 15
-        SLOW_TURN_THRESHOLD = 120   # PWM thấp hơn ngưỡng này mới cần kick
-        KICK_PWM           = 220    # Xung lực thay thế tạm thời
+        if side == "L":
+            last_sign      = self.last_left_sign
+            deadtime_start = self.left_deadtime_start
+            zero_start     = self.left_zero_start
+            in_deadtime    = self.left_in_deadtime
+        else:
+            last_sign      = self.last_right_sign
+            deadtime_start = self.right_deadtime_start
+            zero_start     = self.right_zero_start
+            in_deadtime    = self.right_in_deadtime
 
-        if elapsed < KICKSTART_MS:
-            if 0 < abs(pwm_l) < SLOW_TURN_THRESHOLD:
-                pwm_l = KICK_PWM if pwm_l > 0 else -KICK_PWM
-            if 0 < abs(pwm_r) < SLOW_TURN_THRESHOLD:
-                pwm_r = KICK_PWM if pwm_r > 0 else -KICK_PWM
+        out = speed
+        if in_deadtime:
+            if (now - deadtime_start) < DEADTIME_MS:
+                out = 0
+            else:
+                in_deadtime = False
+                last_sign = req_sign
+                zero_start = now if req_sign == 0 else 0.0
+                out = speed
+        elif req_sign == 0:
+            if zero_start == 0.0:
+                zero_start = now
+            if (now - zero_start) >= DEADTIME_MS:
+                last_sign = 0
+            out = 0
+        else:
+            zero_start = 0.0
+            if last_sign != 0 and req_sign != last_sign:
+                in_deadtime = True
+                deadtime_start = now
+                out = 0
+            else:
+                last_sign = req_sign
+                out = speed
 
-        # --- TRACTION CONTROL (VUỐT GA CHỐNG TRƯỢT TIRE SLIP) ---
-        dt = self.DT_MS
-        if dt > 50: dt = 5
-        max_step = dt * 3
+        if side == "L":
+            self.last_left_sign      = last_sign
+            self.left_deadtime_start = deadtime_start
+            self.left_zero_start     = zero_start
+            self.left_in_deadtime    = in_deadtime
+        else:
+            self.last_right_sign      = last_sign
+            self.right_deadtime_start = deadtime_start
+            self.right_zero_start     = zero_start
+            self.right_in_deadtime    = in_deadtime
+
+        return out
+
+    def _set_motors(self, left_speed, right_speed, bypass_ramp=False):
+        left_speed  = int(_constrain(left_speed, -self.PWM_MAX, self.PWM_MAX))
+        right_speed = int(_constrain(right_speed, -self.PWM_MAX, self.PWM_MAX))
+
+        # 1 & 2. Deadtime 12ms bảo vệ cầu H khi đảo chiều gắt
+        left_speed  = self._apply_deadtime(left_speed, "L")
+        right_speed = self._apply_deadtime(right_speed, "R")
+
+        # 3. Traction Control (smartRamp 3 PWM/ms, bỏ qua khi đang Kickstart)
+        dt = self.current_time - self.last_ramp_time
+        self.last_ramp_time = self.current_time
+        if dt > 50.0 or dt <= 0.0:
+            dt = 5.0
+        max_step = int(dt * 3.0)
 
         def smart_ramp(target, current, step):
             if target == 0 or (target > 0 and current < 0) or (target < 0 and current > 0):
@@ -1452,17 +1531,39 @@ class FSMAgent:
                 return max(target, current - step)
             return target
 
-        pwm_l = smart_ramp(pwm_l, self.current_pwm_L, max_step)
-        pwm_r = smart_ramp(pwm_r, self.current_pwm_R, max_step)
+        if not bypass_ramp:
+            left_speed  = smart_ramp(left_speed, self.current_pwm_L, max_step)
+            right_speed = smart_ramp(right_speed, self.current_pwm_R, max_step)
 
-        self.current_pwm_L = pwm_l
-        self.current_pwm_R = pwm_r
+        self.current_pwm_L = left_speed
+        self.current_pwm_R = right_speed
 
-        # Convert sang hệ quy chiếu của Environment
-        pwm_l_norm = np.clip(pwm_l / 255.0, -1.0, 1.0)
-        pwm_r_norm = np.clip(pwm_r / 255.0, -1.0, 1.0)
+        # Convert sang Action [-1, 1] của SumoEnv (bù trừ đảo chiều kênh l_raw/r_raw)
+        pwm_l_norm = float(np.clip(left_speed / 255.0, -1.0, 1.0))
+        pwm_r_norm = float(np.clip(right_speed / 255.0, -1.0, 1.0))
         thrust = (pwm_l_norm + pwm_r_norm) / 2.0
-        # Sửa lỗi ngược cơ học: Right lấn Left thì xe rẽ Trái (Positive Pivot)
         pivot  = (pwm_r_norm - pwm_l_norm) / 2.0
-
         return [thrust, pivot]
+
+    def _drive_bot(self, left_speed, right_speed):
+        KICKSTART_MS        = 15.0
+        SLOW_TURN_THRESHOLD = 120
+        KICK_PWM            = 220
+
+        elapsed_in_state = self.current_time - self.state_start_time
+        kickstart_active = False
+
+        if elapsed_in_state < KICKSTART_MS:
+            if 0 < abs(left_speed) < SLOW_TURN_THRESHOLD:
+                left_speed = KICK_PWM if left_speed > 0 else -KICK_PWM
+                kickstart_active = True
+            if 0 < abs(right_speed) < SLOW_TURN_THRESHOLD:
+                right_speed = KICK_PWM if right_speed > 0 else -KICK_PWM
+                kickstart_active = True
+
+        action = self._set_motors(left_speed, right_speed, bypass_ramp=kickstart_active)
+
+        clamped_L = int(_constrain(left_speed, -self.PWM_MAX, self.PWM_MAX))
+        clamped_R = int(_constrain(right_speed, -self.PWM_MAX, self.PWM_MAX))
+        self.active_pwm = int((clamped_L + clamped_R) / 2)
+        return action
