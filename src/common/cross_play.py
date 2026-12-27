@@ -43,14 +43,15 @@ PLAYER_2_TYPE = "dummy"
 PLAYER_2_ARCH = "dummy"
 MODEL_2_PATH = ""
 
-MAX_STEPS = 1000
+MAX_STEPS = 3600  # 30 giây mô phỏng ở 120Hz (đủ test các pha giằng co, Kamikaze & Stalemate)
 
 # ==========================================
 # --- ROBOT STATS / WEIGHT CLASSES CONFIG ---
+# (Thông số thật từ test_fixed.step + my_sumobot_component.txt)
 # ==========================================
 ROBOT_1_STATS = {
     "mass": 1.33,
-    "width_scale": 0.975,
+    "width_scale": 1.0,  # ROBOT_SIDE đã là 149.0 mm chuẩn CAD
     "friction": 0.003,
     "lateral_friction": 0.85,
     "motor_cfg": MotorConfig(
@@ -64,7 +65,17 @@ ROBOT_1_STATS = {
         no_load_current_a=0.3,
         worm_gear=True,
         wheel_diameter_m=0.065,
+        wheel_width_m=0.027,
+        shore_A=33.0,
         starting_voltage_v=2.0,
+        wheel_track_m=0.1186,
+        wheel_pos_offset=-0.2225,
+        com_height_m=0.052,
+        com_fwd_from_axle_m=0.0097,
+        wedge_angle_deg=45.75,
+        wedge_clearance_mm=2.06,
+        motor_lr_mismatch=0.03,   # Sai lệch thực tế ±3% giữa 2 motor 5840-31zy
+        imu_noise_g=0.04,         # Rung nền hộp số trục vít lên IMU LSM6DS3
     ),
     "driver_cfg": DriverConfig(
         undervoltage_lockout_v=6.0,
@@ -74,7 +85,7 @@ ROBOT_1_STATS = {
         pwm_resolution=255,
     ),
     "battery_cfg": BatteryConfig(
-        nominal_voltage=12.0,
+        nominal_voltage=12.2,     # Pin LiPo 3S 1500mAh 45C thực tế lúc thi đấu (11.4–12.6V)
         r_internal_ohm=0.05,
         max_discharge_a=45.0,
     ),
@@ -82,7 +93,7 @@ ROBOT_1_STATS = {
 
 ROBOT_2_STATS = {
     "mass": 1.32,
-    "width_scale": 0.925,
+    "width_scale": 0.95,
     "friction": 0.003,
     "lateral_friction": 0.85,
     "motor_cfg": MotorConfig(
@@ -96,7 +107,17 @@ ROBOT_2_STATS = {
         no_load_current_a=0.3,
         worm_gear=True,
         wheel_diameter_m=0.065,
+        wheel_width_m=0.027,
+        shore_A=33.0,
         starting_voltage_v=2.0,
+        wheel_track_m=0.115,
+        wheel_pos_offset=-0.18,
+        com_height_m=0.038,
+        com_fwd_from_axle_m=0.015,
+        wedge_angle_deg=30.0,     # Đối thủ lưỡi thấp/sắc hơn (30°, hở 1.5mm) để stress-test
+        wedge_clearance_mm=1.5,
+        motor_lr_mismatch=0.02,
+        imu_noise_g=0.03,
     ),
     "driver_cfg": DriverConfig(
         undervoltage_lockout_v=6.0,
@@ -106,7 +127,7 @@ ROBOT_2_STATS = {
         pwm_resolution=255,
     ),
     "battery_cfg": BatteryConfig(
-        nominal_voltage=12.0,
+        nominal_voltage=12.2,
         r_internal_ohm=0.05,
         max_discharge_a=45.0,
     ),
@@ -190,8 +211,8 @@ def apply_robot_stats(env, stats1, stats2):
             robot.battery = stats["battery_cfg"]
 
 def main():
-    # 1. Khởi tạo môi trường & MLflow
-    env = SumoEnv(render_mode=True)
+    # 1. Khởi tạo môi trường chuẩn UTC (có random bụi sàn nhẹ) & MLflow
+    env = SumoEnv(render_mode=True, domain_randomization=True)
     mlflow_mgr = MLflowManager(experiment_name="Sumo_CrossPlay")
     
     run_name = f"{PLAYER_1_ARCH.upper()}_vs_{PLAYER_2_ARCH.upper()}"

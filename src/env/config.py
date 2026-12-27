@@ -9,18 +9,27 @@ AI_HZ = 120
 STEPS_PER_AI = PHYSICS_HZ // AI_HZ
 M_TO_PX = 387
 
-# Arena
-ARENA_INNER_DIAMETER_M = 0.95
-ARENA_EDGE_WIDTH_M = 0.025
+# Arena (Chuẩn luật UTC: Đường kính 100cm, viền trắng 5cm -> lõi đen 90cm)
+ARENA_INNER_DIAMETER_M = 0.90
+ARENA_EDGE_WIDTH_M = 0.05
 ARENA_DIAMETER_M = ARENA_INNER_DIAMETER_M + (2 * ARENA_EDGE_WIDTH_M)  # 1.00m
 ARENA_RADIUS = int((ARENA_DIAMETER_M / 2) * M_TO_PX)
+SHIKIRI_HALF_DIST_M = 0.10  # Hai vạch khởi động cách nhau 20cm (mỗi bên cách tâm 10cm)
+SHIKIRI_LENGTH_M = 0.20     # Chiều dài vạch khởi động tiêu chuẩn
 BACKGROUND_COLOR = (120, 120, 120)
 ARENA_COLOR = (20, 20, 20)
 ARENA_LINE_COLOR = (255, 255, 255)
+SHIKIRI_LINE_COLOR = (95, 75, 55)  # Nâu tối (không kích hoạt cảm biến vạch trắng)
 
-# Robot
-ROBOT_SIDE = 0.15  # UTC Rule: 15x15cm
+# Robot (Thông số đo thật từ test_fixed.step của Non-magnetic-Sumobot-V2)
+ROBOT_SIDE = 0.149           # 149.0 x 149.0 mm (luật UTC <= 150x150mm)
 ROBOT_SIZE_PX = int(ROBOT_SIDE * M_TO_PX)
+WHEEL_TRACK_M = 0.1186       # Khoảng cách tâm 2 bánh thật = 118.6 mm
+COM_HEIGHT_M = 0.052         # Trọng tâm cao 51.95 mm so với mặt sàn (do 2 motor 5840 dựng đứng)
+COM_FWD_FROM_AXLE_M = 0.0097 # Trọng tâm (Y=51.0mm) nằm trước trục bánh (Y=41.35mm) khoảng 9.7mm
+WEDGE_ANGLE_DEG = 45.75      # Góc lưỡi ủi dưới đo từ Component5:1
+WEDGE_CLEARANCE_MM = 2.06    # Khoảng hở mũi lưỡi ủi so với mặt sàn
+TIP_OVER_ANGLE_DEG = 65.0    # Luật UTC: Lật ngã quá ngưỡng này tính thua hiệp
 ROBOT_COLOR_1 = (225, 110, 35)   # Cam đậm hơn
 ROBOT_COLOR_2 = (65, 145, 220)   # Xanh dương đậm hơn
 
@@ -82,6 +91,16 @@ class MotorConfig:
     # --- Phát hiện Stall ---
     stall_throttle_threshold: float = 0.15
     stall_speed_fraction: float = 0.06
+
+    # --- Hình học khung & sai lệch phần cứng thực tế (đo từ test_fixed.step) ---
+    wheel_track_m: float = 0.1186        # Khoảng cách tâm 2 bánh (m)
+    wheel_pos_offset: float = -0.2225    # Vị trí trục bánh so với tâm khung (-33.15mm / 149mm)
+    com_height_m: float = 0.052          # Chiều cao trọng tâm so với sàn (m)
+    com_fwd_from_axle_m: float = 0.0097  # Trọng tâm nằm trước trục bánh (m)
+    wedge_angle_deg: float = 45.75       # Góc dốc lưỡi ủi trước (độ)
+    wedge_clearance_mm: float = 2.06     # Độ hở mũi lưỡi ủi so với sàn (mm)
+    motor_lr_mismatch: float = 0.0       # Sai lệch tự nhiên giữa 2 motor (VD 0.03 = ±3%)
+    imu_noise_g: float = 0.0             # Nhiễu rung nền IMU LSM6DS3 (G RMS, VD 0.04G)
 
     def get_r_motor(self) -> float:
         """Điện trở cuộn dây. Nếu không set, derive từ V/I_stall."""
@@ -192,7 +211,8 @@ def compute_physics_from_motor(cfg: MotorConfig, v_applied: float = None):
 
     wheel_v_max    = 2 * math.pi * wheel_radius * no_load_rpm_eff / 60  # m/s
     max_speed      = (wheel_v_max * M_TO_PX) / PHYSICS_HZ              # px/tick
-    omega_max_rads = wheel_v_max / (ROBOT_SIDE / 2)
+    half_track     = getattr(cfg, "wheel_track_m", WHEEL_TRACK_M) / 2.0
+    omega_max_rads = wheel_v_max / half_track
     rotate_speed   = omega_max_rads / PHYSICS_HZ                        # rad/tick
     stall_force    = stall_torque_eff / wheel_radius                    # N
     rated_force    = cfg.rated_torque_nm * v_ratio / wheel_radius       # N
@@ -215,7 +235,7 @@ def compute_physics_from_motor(cfg: MotorConfig, v_applied: float = None):
 _default_physics = compute_physics_from_motor(DEFAULT_MOTOR_CONFIG)
 
 WHEEL_DIAMETER   = DEFAULT_MOTOR_CONFIG.wheel_diameter_m
-WHEEL_POS_OFFSET = -0.2
+WHEEL_POS_OFFSET = DEFAULT_MOTOR_CONFIG.wheel_pos_offset
 MOTOR_MAX_RPM    = DEFAULT_MOTOR_CONFIG.no_load_rpm
 WHEEL_V_MAX      = _default_physics["wheel_v_max"]
 MAX_FORCE_N      = _default_physics["stall_force"]
@@ -238,7 +258,8 @@ FRICTION              = 0.003   # Rolling resistance nhẹ (ma sát lăn bánh +
 LATERAL_FRICTION      = 0.85
 GRAVITY_MPS2          = 9.8
 GRAVITY               = (GRAVITY_MPS2 * M_TO_PX) * (DT_S**2)
-STATIC_FRICTION_COEFF = 1.6
+STATIC_FRICTION_COEFF = 1.25   # Sàn gỗ/MDF sơn đen không từ tính (lốp cao su 33A thực tế ~1.0–1.35)
+WHITE_LINE_FRICTION_MULT = 0.85 # Viền sơn trắng bóng hơi trơn hơn nền đen nhám
 CONTACT_FRICTION_COEFF = 0.5   # Hệ số ma sát tiếp xúc giữa 2 robot khi va chạm
 MAX_TORQUE_ACCEL      = ACCELERATION * 2.0
 MOTOR_DEADBAND        = 2.0 / 12.0  # Điện áp khởi động 2V trên nguồn định mức 12V (2/12 ≈ 0.167)
@@ -248,8 +269,15 @@ MOTOR_DEADBAND        = 2.0 / 12.0  # Điện áp khởi động 2V trên nguồ
 MAX_ACCEL_OBS = 10.0 * GRAVITY
 MAX_PITCH     = 90.0
 
-# Sensors
+# Sensors (Tọa độ gắn 5 mắt VL53L1X đo thật từ test_fixed.step theo hệ (fwd_m, left_m) từ tâm xe)
 SENSOR_ANGLES      = [-90, -45, 0, 45, 90]
+SENSOR_MOUNT_OFFSETS_M = [
+    (0.0233, -0.0692),  # -90° (Right, VL53l1X:5)
+    (0.0342, -0.0202),  # -45° (Front-Right, VL53l1X:2)
+    (0.0465,  0.0000),  #   0° (Front, VL53l1X:1 — lùi 28mm sau mũi lưỡi ủi)
+    (0.0355,  0.0197),  # +45° (Front-Left, VL53l1X:3)
+    (0.0233,  0.0702),  # +90° (Left, VL53l1X:4)
+]
 NUM_SENSORS        = len(SENSOR_ANGLES)
 SENSOR_MAX_DIST_M  = 0.8
 SENSOR_MAX_DIST_PX = SENSOR_MAX_DIST_M * M_TO_PX

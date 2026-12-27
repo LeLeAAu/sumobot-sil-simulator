@@ -59,8 +59,8 @@ import numpy as np
 from src.env.config import (
     DEFAULT_MOTOR_CONFIG, DEFAULT_DRIVER_CONFIG, DEFAULT_BATTERY_CONFIG,
     MOTOR_DEADBAND, FRICTION, LATERAL_FRICTION,
-    STATIC_FRICTION_COEFF, GRAVITY_MPS2, ROBOT_SIZE_PX,
-    PHYSICS_HZ, M_TO_PX,
+    STATIC_FRICTION_COEFF, GRAVITY_MPS2, GRAVITY, ROBOT_SIZE_PX,
+    PHYSICS_HZ, M_TO_PX, WHEEL_TRACK_M, WHEEL_POS_OFFSET,
 )
 
 
@@ -95,6 +95,11 @@ class SumoRobot:
         self.roll = 0.0
         self.impact_detected = False
         self.was_impacted = False
+        self.is_lifting_opponent = False
+
+        # Tải trọng pháp tuyến động (bị hớt gầm -> < 1.0, đè được địch -> > 1.0) & ma sát mặt sàn cục bộ
+        self.normal_load_scale = 1.0
+        self.surface_friction_scale = 1.0
 
         self.mass = mass
         self.width = ROBOT_SIZE_PX
@@ -107,6 +112,8 @@ class SumoRobot:
         # Derived motor constants (tại nominal voltage)
         self._r_motor  = self.motor_cfg.get_r_motor()
         self._ke       = self.motor_cfg.get_ke()
+        self.lr_gain_L = 1.0
+        self.lr_gain_R = 1.0
         self._update_motor_physics()
 
         # Stall Thermal state
@@ -152,8 +159,20 @@ class SumoRobot:
         """Cache wheel geometry từ motor_cfg (không phụ thuộc voltage)."""
         self.wheel_radius = self.motor_cfg.wheel_diameter_m / 2
         mot = self.motor_cfg
+        self.wheel_track_m = getattr(mot, "wheel_track_m", WHEEL_TRACK_M)
+        self.wheel_pos_offset = getattr(mot, "wheel_pos_offset", WHEEL_POS_OFFSET)
         delta_i = max(1e-3, mot.stall_current_a - mot.no_load_current_a)
         self._kt = mot.stall_torque_nm / delta_i
+
+        # Sai lệch tự nhiên giữa 2 motor trái/phải (cố định trong suốt 1 trận)
+        mismatch = float(getattr(mot, "motor_lr_mismatch", 0.0))
+        if mismatch > 0.0:
+            delta_m = float(np.random.uniform(-mismatch, mismatch))
+            self.lr_gain_L = 1.0 + delta_m
+            self.lr_gain_R = 1.0 - delta_m
+        else:
+            self.lr_gain_L = 1.0
+            self.lr_gain_R = 1.0
         
         # ============================================================
         # TÍNH TOÁN HIỆU ỨNG TỪ BỀ RỘNG VÀ ĐỘ CỨNG SHORE A
@@ -289,12 +308,36 @@ class SumoRobot:
     def update_imu(self):
         """
         Cập nhật cảm biến IMU sau khi cả động lực học và va chạm của tick hiện tại đã hoàn tất.
+        Có tính chuyển tải trọng động (weight transfer / wheelie) theo chiều cao trọng tâm thực tế.
         """
         self.accel_x = self.v - self.last_v
         self.accel_y = self.v_side - self.last_v_side
 
-        self.pitch = max(-90.0, min(90.0, (self.pitch + self.accel_x * 0.1) * 0.88))
+        # Chuyển tải trọng theo chiều cao trọng tâm (tăng tốc -> bổng mũi nhẹ, phanh -> chúi mũi)
+        a_g = self.accel_x / GRAVITY if GRAVITY > 1e-9 else 0.0
+        com_h = getattr(self.motor_cfg, "com_height_m", 0.052)
+        pitch_impulse = a_g * (com_h / 0.052) * 0.45
+        self.pitch = max(-90.0, min(90.0, (self.pitch + pitch_impulse) * 0.88))
         self.roll  = max(-90.0, min(90.0, self.roll * 0.88))
+
+        # Hồi dần tải trọng pháp tuyến động về 1.0 sau pha hớt gầm
+        self.normal_load_scale = 1.0 + (self.normal_load_scale - 1.0) * 0.85
+
+    def get_wheel_world_positions(self):
+        """Trả về tọa độ thế giới (x_L, y_L), (x_R, y_R) của 2 bánh theo đúng wheel_track_m & wheel_pos_offset."""
+        rad = math.radians(self.angle)
+        fwd_x, fwd_y = math.cos(rad), math.sin(rad)
+        side_x, side_y = -math.sin(rad), math.cos(rad)  # +side là bên Trái robot
+
+        axle_shift_px = self.width * self.wheel_pos_offset
+        half_track_px = (self.wheel_track_m / 2.0) * M_TO_PX
+
+        axle_x = self.x + fwd_x * axle_shift_px
+        axle_y = self.y + fwd_y * axle_shift_px
+
+        left_pos  = (axle_x + side_x * half_track_px, axle_y + side_y * half_track_px)
+        right_pos = (axle_x - side_x * half_track_px, axle_y - side_y * half_track_px)
+        return left_pos, right_pos
 
     def compute_dynamics(self, v_target_raw, omega_target_raw,
                          v_supply: float = None):
@@ -371,14 +414,14 @@ class SumoRobot:
         self.duty_cycle = avg_duty_norm
 
         # ============================================================
-        # 2. ĐỘNG HỌC TỪNG BÁNH (TANK-DRIVE PHYSICS)
+        # 2. ĐỘNG HỌC TỪNG BÁNH (TANK-DRIVE PHYSICS theo đúng wheel_track_m thật)
         # ============================================================
-        half_w_px = self.width / 2.0
+        half_track_px = (self.wheel_track_m / 2.0) * M_TO_PX
         # Vận tốc thực tế từng bánh (px/tick) tại đầu frame
-        v_L_px = self.v + self.omega * half_w_px
-        v_R_px = self.v - self.omega * half_w_px
+        v_L_px = self.v + self.omega * half_track_px
+        v_R_px = self.v - self.omega * half_track_px
 
-        def get_wheel_force(duty_norm, duty_sign, v_wheel_px, i_old, derating):
+        def get_wheel_force(duty_norm, duty_sign, v_wheel_px, i_old, derating, lr_gain):
             v_ms = v_wheel_px * (PHYSICS_HZ / M_TO_PX)
             rpm = (v_ms / (2 * math.pi * self.wheel_radius)) * 60.0
             
@@ -394,16 +437,17 @@ class SumoRobot:
                     brake_factor = max(0.0, min(1.0, self.motor_cfg.gear_backdrive_friction))
 
                 if brake_factor > 0.0 and abs(v_wheel_px) > 1e-9:
-                    f_max = STATIC_FRICTION_COEFF * self.grip_multiplier * (self.mass / 2.0) * GRAVITY_MPS2 * brake_factor
+                    f_max = (STATIC_FRICTION_COEFF * self.grip_multiplier * self.surface_friction_scale *
+                             self.normal_load_scale * (self.mass / 2.0) * GRAVITY_MPS2 * brake_factor)
                     f_stop = abs(v_ms) * (self.mass / 2.0) * PHYSICS_HZ
                     f_brake = min(f_max, f_stop)
                     return -math.copysign(f_brake, v_wheel_px), i_new, v_eff_abs, cutoff
                 return 0.0, i_new, v_eff_abs, cutoff
 
-            # Tính Torque từ dòng điện: T = Kt * (I - I_0)
+            # Tính Torque từ dòng điện: T = Kt * (I - I_0) * derating * lr_gain
             i_abs = abs(i_new)
             if i_abs > self.motor_cfg.no_load_current_a:
-                torque_mag = self._kt * (i_abs - self.motor_cfg.no_load_current_a)
+                torque_mag = self._kt * (i_abs - self.motor_cfg.no_load_current_a) * lr_gain
             else:
                 torque_mag = 0.0
             
@@ -422,8 +466,8 @@ class SumoRobot:
         derating_R = self._get_thermal_derating_for(self.stall_heat_R)
 
         # Tính lực từng bánh và cập nhật state dòng điện giả định chưa trượt
-        F_L, self.i_L, v_mot_L, cut_L = get_wheel_force(l_duty_norm, l_sign, v_L_px, self.i_L, derating_L)
-        F_R, self.i_R, v_mot_R, cut_R = get_wheel_force(r_duty_norm, r_sign, v_R_px, self.i_R, derating_R)
+        F_L, self.i_L, v_mot_L, cut_L = get_wheel_force(l_duty_norm, l_sign, v_L_px, self.i_L, derating_L, self.lr_gain_L)
+        F_R, self.i_R, v_mot_R, cut_R = get_wheel_force(r_duty_norm, r_sign, v_R_px, self.i_R, derating_R, self.lr_gain_R)
 
         # ============================================================
         # 4. KINEMATICS & TRACTION CIRCLE (Xử lý trượt bánh trước để cập nhật dòng điện thực tế)
@@ -431,12 +475,12 @@ class SumoRobot:
         cfg = self.motor_cfg
         drv = self.driver_cfg
         
-        # Lực pháp tuyến trên mỗi bánh
-        f_normal = (self.mass / 2.0) * GRAVITY_MPS2
+        # Lực pháp tuyến trên mỗi bánh (tính cả chuyển tải trọng khi bị hớt gầm / đè địch)
+        f_normal = (self.mass / 2.0) * GRAVITY_MPS2 * max(0.15, self.normal_load_scale)
         
-        # Tính toán lại hệ số ma sát thực tế (Đã bù trừ bề rộng lốp)
-        mu_static_eff = STATIC_FRICTION_COEFF * self.grip_multiplier
-        mu_kinetic_eff = (STATIC_FRICTION_COEFF * 0.65) * self.grip_multiplier
+        # Tính toán lại hệ số ma sát thực tế (bề rộng + Shore A + mặt sàn/vạch trắng/bụi)
+        mu_static_eff = STATIC_FRICTION_COEFF * self.grip_multiplier * self.surface_friction_scale
+        mu_kinetic_eff = (STATIC_FRICTION_COEFF * 0.65) * self.grip_multiplier * self.surface_friction_scale
 
         # Lực bám cực đại theo bề rộng lốp
         max_f_static = mu_static_eff * f_normal
@@ -524,10 +568,9 @@ class SumoRobot:
         self.stall_heat = max(self.stall_heat_L, self.stall_heat_R)
         self.is_stalling = is_stalling_L or is_stalling_R
 
-        # Tính tổng lực và Momen xoắn (Dùng F_L, F_R sau khi đã xử lý mất bám)
-        W_m = self.width / M_TO_PX
+        # Tính tổng lực và Momen xoắn (cánh tay đòn dùng đúng khoảng cách tâm 2 bánh wheel_track_m)
         F_total = F_L + F_R
-        Torque_total = (F_L - F_R) * (W_m / 2.0)
+        Torque_total = (F_L - F_R) * (self.wheel_track_m / 2.0)
 
         # Momen quán tính chuẩn (kg * m^2)
         I_m2 = self.I / (M_TO_PX**2)

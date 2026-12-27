@@ -153,6 +153,15 @@ class SumoRenderer:
             pygame.draw.circle(self.bg_surface, ARENA_COLOR, center, inner_radius)
             
             self._draw_grid(inner_radius, surface=self.bg_surface)
+
+            # Vẽ 2 vạch khởi động Shikiri chuẩn luật UTC (cách nhau 20cm, dài 20cm)
+            shikiri_x = SHIKIRI_HALF_DIST_M * M_TO_PX
+            shikiri_half_len = (SHIKIRI_LENGTH_M / 2.0) * M_TO_PX
+            for sx in (-shikiri_x, shikiri_x):
+                p1 = self._to_screen(sx, -shikiri_half_len)
+                p2 = self._to_screen(sx, shikiri_half_len)
+                pygame.draw.line(self.bg_surface, SHIKIRI_LINE_COLOR, p1, p2, 4)
+
             pygame.draw.circle(self.bg_surface, (50, 50, 50), center, radius, 2)
 
         self.screen.blit(self.bg_surface, (0, 0))
@@ -190,17 +199,15 @@ class SumoRenderer:
 
         rad = math.radians(robot.angle)
         forward = np.array([math.cos(rad), math.sin(rad)])
-        side = np.array([-math.sin(rad), math.cos(rad)])
 
-        for m in [-1, 1]:
-            wheel_center = np.array([robot.x, robot.y]) + side * (robot.width / 2 * m)
-            wheel_center += forward * (robot.width * WHEEL_POS_OFFSET)
-            s_world = wheel_center - forward * (robot.width * 0.2)
-            e_world = wheel_center + forward * (robot.width * 0.2)
+        for wheel_pos in robot.get_wheel_world_positions():
+            wheel_center = np.array(wheel_pos)
+            s_world = wheel_center - forward * (robot.width * 0.22)
+            e_world = wheel_center + forward * (robot.width * 0.22)
             pygame.draw.line(
                 self.screen, (0, 0, 0),
                 self._to_screen(s_world[0], s_world[1]),
-                self._to_screen(e_world[0], e_world[1]), 6,
+                self._to_screen(e_world[0], e_world[1]), 7,
             )
 
         front_mid_world = (world_corners[1] + world_corners[2]) / 2
@@ -231,11 +238,19 @@ class SumoRenderer:
 
         for i, (robot, obs) in enumerate(zip(robots, observations)):
             global_angle_rad = math.radians(robot.angle)
-            start_x, start_y = robot.x, robot.y
-            start_pos_screen = self._to_screen(start_x, start_y)
+            cos_g = math.cos(global_angle_rad)
+            sin_g = math.sin(global_angle_rad)
+            scale_w = robot.width / max(1.0, float(ROBOT_SIZE_PX))
 
             sensor_vals = obs[7 : 7 + NUM_SENSORS]
             for j, val in enumerate(sensor_vals):
+                fwd_off_m, left_off_m = SENSOR_MOUNT_OFFSETS_M[j]
+                fwd_px = fwd_off_m * M_TO_PX * scale_w
+                left_px = left_off_m * M_TO_PX * scale_w
+                start_x = robot.x + fwd_px * cos_g - left_px * sin_g
+                start_y = robot.y + fwd_px * sin_g + left_px * cos_g
+                start_pos_screen = self._to_screen(start_x, start_y)
+
                 angle_deg = SENSOR_ANGLES[j]
                 ray_angle = global_angle_rad + math.radians(angle_deg)
                 

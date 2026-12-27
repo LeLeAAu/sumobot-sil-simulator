@@ -41,9 +41,13 @@ class SumoEnv:
     def __init__(self, render_mode=False, render_vectors=True,
                  r1_motor_cfg=None, r2_motor_cfg=None,
                  r1_driver_cfg=None, r2_driver_cfg=None,
-                 r1_battery_cfg=None, r2_battery_cfg=None):
+                 r1_battery_cfg=None, r2_battery_cfg=None,
+                 domain_randomization=False, start_delay_s=0.0):
         self.render_mode = render_mode
         self.render_vectors = render_vectors
+        self.domain_randomization = domain_randomization
+        self.start_delay_steps = int(round(start_delay_s * AI_HZ))
+        self.arena_friction_scale = 1.0
         self.r1_motor_cfg   = r1_motor_cfg   if r1_motor_cfg   is not None else DEFAULT_MOTOR_CONFIG
         self.r2_motor_cfg   = r2_motor_cfg   if r2_motor_cfg   is not None else DEFAULT_MOTOR_CONFIG
         self.r1_driver_cfg  = r1_driver_cfg  if r1_driver_cfg  is not None else DEFAULT_DRIVER_CONFIG
@@ -106,6 +110,12 @@ class SumoEnv:
         self.done = False
         self.steps = 0
 
+        # Domain randomization (bụi sàn gỗ 0.85..1.10x mỗi ván khi bật)
+        if self.domain_randomization:
+            self.arena_friction_scale = float(np.random.uniform(0.85, 1.10))
+        else:
+            self.arena_friction_scale = 1.0
+
         self.has_collision_occurred = False
         self.last_action1 = np.zeros(2)
         self.last_action2 = np.zeros(2)
@@ -136,16 +146,28 @@ class SumoEnv:
         self.r1_dot = 0.0
         self.r2_dot = 0.0
 
+        # Nếu đang trong thời gian chờ xuất phát (luật UTC 3 giây), khóa lệnh motor về [0, 0]
+        if self.steps <= self.start_delay_steps:
+            eff_act1, eff_act2 = [0.0, 0.0], [0.0, 0.0]
+        else:
+            eff_act1, eff_act2 = action1, action2
+
         # Reset impact cờ TRƯỚC vòng lặp substep để không xóa mất va chạm ở substep đầu
+        black_radius = (ARENA_INNER_DIAMETER_M / 2.0) * M_TO_PX
         for r in self.robots:
             r.impact_detected = False
+            r.is_lifting_opponent = False
+            # Ma sát sàn đấu thay đổi khi bánh đè lên viền sơn trắng bóng
+            (xL, yL), (xR, yR) = r.get_wheel_world_positions()
+            on_white = (math.hypot(xL, yL) > black_radius) or (math.hypot(xR, yR) > black_radius)
+            r.surface_friction_scale = self.arena_friction_scale * (WHITE_LINE_FRICTION_MULT if on_white else 1.0)
         angle_start = [r.angle for r in self.robots]
         peak_ax = [0.0, 0.0]
         peak_ay = [0.0, 0.0]
 
         is_collision = False
         for _ in range(STEPS_PER_AI):
-            for r, action in zip(self.robots, [action1, action2]):
+            for r, action in zip(self.robots, [eff_act1, eff_act2]):
                 # Tính voltage sag: battery cấp cho 2 motor → dòng tổng = I_motor
                 total_i = r.motor_current_a
                 v_supply = r.battery.compute_voltage_under_load(total_i)
@@ -246,29 +268,47 @@ class SumoEnv:
             gv1 = get_robot_global_velocity(self.robot1)
             gv2 = get_robot_global_velocity(self.robot2)
             
-           # --- HIỆU ỨNG MẶT NÊM (WEDGE EFFECT) ---
+            # --- HIỆU ỨNG MẶT NÊM & CHUYỂN TẢI TRỌNG (WEDGE / SCOOP EFFECT) ---
             speed_r1_attack = np.dot(gv1, axis)
             speed_r2_attack = -np.dot(gv2, axis)
             
             if speed_r1_attack + speed_r2_attack > -1.0:
                 throttle1 = self.robot1.last_v_target
                 throttle2 = self.robot2.last_v_target
-                
-                # HIỆU ỨNG MẶT NÊM THỰC TẾ: Hai xe đâm nhau chính diện sẽ KHÔNG bênh đầu nhau
-                # Trừ khi một xe chủ động PHANH/LÙI (throttle < 0.0) làm mũi xe chúi sát đất, 
-                # trong khi xe kia vẫn ngoan cố lao tới (throttle > 0.5)
-                
-                # R2 hớt R1 (R2 đang phanh/lùi chúi mũi, R1 lao tới hoặc bị đâm từ sau)
-                if throttle2 < 0.0 and throttle1 > 0.5 and dot2_raw > 0.8:
-                    eff_m1 *= 0.15 
+
+                # Độ cao mũi hiệu dụng (mm): khoảng hở lưỡi + ảnh hưởng pitch + góc dốc lưỡi
+                h1_eff = (getattr(self.robot1.motor_cfg, "wedge_clearance_mm", 2.0) +
+                          max(0.0, self.robot1.pitch) * 0.6 +
+                          getattr(self.robot1.motor_cfg, "wedge_angle_deg", 45.0) * 0.05)
+                h2_eff = (getattr(self.robot2.motor_cfg, "wedge_clearance_mm", 2.0) +
+                          max(0.0, self.robot2.pitch) * 0.6 +
+                          getattr(self.robot2.motor_cfg, "wedge_angle_deg", 45.0) * 0.05)
+
+                # Trường hợp 1: Hớt gầm chủ động (phanh/lùi chúi mũi vs địch lao tới)
+                # Trường hợp 2: Cả 2 cùng ủi nhưng 1 bên có lưỡi thấp/sắc hơn rõ rệt (chênh > 0.8mm)
+                r2_scoops_r1 = (
+                    (throttle2 < 0.0 and throttle1 > 0.5 and dot2_raw > 0.8) or
+                    (dot2_raw > 0.75 and (h1_eff - h2_eff) > 0.8 and (throttle2 > 0.2 or speed_r2_attack > 0.2))
+                )
+                r1_scoops_r2 = (
+                    (throttle1 < 0.0 and throttle2 > 0.5 and dot1_raw > 0.8) or
+                    (dot1_raw > 0.75 and (h2_eff - h1_eff) > 0.8 and (throttle1 > 0.2 or speed_r1_attack > 0.2))
+                )
+
+                if r2_scoops_r1 and not r1_scoops_r2:
+                    eff_m1 *= 0.20
+                    self.robot1.normal_load_scale = 0.35   # R1 bị bổng bánh -> mất độ bám
+                    self.robot2.normal_load_scale = 1.35   # R2 được đè thêm tải trọng -> bám chặt hơn
+                    self.robot2.is_lifting_opponent = True
                     if dot1_raw < -0.3:
                         self.robot1.pitch -= 10.0 # R1 bị bổng đuôi
                     else:
                         self.robot1.pitch += 10.0 # R1 bị bổng mũi
-                    
-                # R1 hớt R2 (R1 đang phanh/lùi chúi mũi, R2 lao tới hoặc bị đâm từ sau)
-                elif throttle1 < 0.0 and throttle2 > 0.5 and dot1_raw > 0.8:
-                    eff_m2 *= 0.15 
+                elif r1_scoops_r2 and not r2_scoops_r1:
+                    eff_m2 *= 0.20
+                    self.robot2.normal_load_scale = 0.35
+                    self.robot1.normal_load_scale = 1.35
+                    self.robot1.is_lifting_opponent = True
                     if dot2_raw < -0.3:
                         self.robot2.pitch -= 10.0 # R2 bị bổng đuôi
                     else:
@@ -364,19 +404,25 @@ class SumoEnv:
         return False
 
     def _generate_start_positions(self, randPositions):
-        dist = self.ARENA_RADIUS * 0.7
+        # Đảm bảo 4 góc robot (kể cả khi xoay 45°) nằm gọn trong lõi đen 90cm (r_inner ≈ 174px)
+        r_inner = (ARENA_INNER_DIAMETER_M / 2.0) * M_TO_PX
+        dist = min(self.ARENA_RADIUS * 0.65, r_inner - (ROBOT_SIZE_PX * 0.78))
         
-        # Danh sách kịch bản: (R1_angle, R2_angle)
-        # Hướng trực diện của R1 là 0 độ (hướng sang phải)
-        # Hướng trực diện của R2 là 180 độ (hướng sang trái)
+        # 12 kịch bản đặt bot chuẩn trọng tài UTC (rule_UTC.txt):
+        # Trực diện, Chéo ±45°, Lưng đối lưng, Hông đối hông, và Chéo lưng ±135°
         scenarios = [
-            (0.0, 180.0),    # Trực diện - Trực diện
-            (0.0, 225.0),    # Trực diện - Chéo góc 45 độ (180 + 45)
-            (0.0, 135.0),    # Trực diện - Chéo góc -45 độ (180 - 45)
-            (45.0, 180.0),   # Chéo góc 45 độ - trực diện (0 + 45, 180)
-            (-45.0, 180.0),  # Chéo góc -45 độ - trực diện (0 - 45, 180)
-            (45.0, 135.0),   # Chéo góc 45 độ - chéo góc -45 độ (0 + 45, 180 - 45)
-            (-45.0, 225.0),  # Chéo góc -45 độ - chéo góc 45 độ (0 - 45, 180 + 45)
+            (0.0, 180.0),     # Trực diện - Trực diện
+            (0.0, 225.0),     # Trực diện - Chéo 45°
+            (0.0, 135.0),     # Trực diện - Chéo -45°
+            (45.0, 180.0),    # Chéo 45° - Trực diện
+            (-45.0, 180.0),   # Chéo -45° - Trực diện
+            (45.0, 135.0),    # Chéo 45° - Chéo -45°
+            (-45.0, 225.0),   # Chéo -45° - Chéo 45°
+            (180.0, 0.0),     # Lưng đối lưng (Back-to-Back — luật UTC)
+            (90.0, 90.0),     # Hông đối hông cùng chiều (Side-to-Side — luật UTC)
+            (90.0, -90.0),    # Hông đối hông ngược chiều (Side-to-Side — luật UTC)
+            (135.0, -45.0),   # Chéo lưng 135° / -45°
+            (-135.0, 45.0),   # Chéo lưng -135° / 45°
         ]
         
         r1_angle, r2_angle = scenarios[self.scenario_index]
@@ -499,11 +545,11 @@ class SumoEnv:
         omega = viewer.measured_omega
         global_angle_rad = math.radians(viewer.angle % 360)
 
-        # 1. Multi-Sensor Raycasting
-        # Cảm biến dò tìm đối thủ, trả về khoảng cách chuẩn hóa (0.0 đến 1.0)
-        # 1.0 nghĩa là không thấy gì (max distance).
+        # 1. Multi-Sensor Raycasting từ đúng vị trí gắn 5 mắt VL53L1X (đo từ test_fixed.step)
         sensor_readings = []
-        ray_origin = np.array([viewer.x, viewer.y])
+        cos_g = math.cos(global_angle_rad)
+        sin_g = math.sin(global_angle_rad)
+        scale_w = viewer.width / max(1.0, float(ROBOT_SIZE_PX))
         
         fov_rad = math.radians(SENSOR_FOV)
         if SENSOR_RAYS > 1:
@@ -511,7 +557,14 @@ class SumoEnv:
         else:
             step_rad = 0.0
             
-        for angle_deg in SENSOR_ANGLES:
+        for s_idx, angle_deg in enumerate(SENSOR_ANGLES):
+            fwd_off_m, left_off_m = SENSOR_MOUNT_OFFSETS_M[s_idx]
+            fwd_px = fwd_off_m * M_TO_PX * scale_w
+            left_px = left_off_m * M_TO_PX * scale_w
+            ox = viewer.x + fwd_px * cos_g - left_px * sin_g
+            oy = viewer.y + fwd_px * sin_g + left_px * cos_g
+            ray_origin = np.array([ox, oy])
+
             base_ray_angle = global_angle_rad + math.radians(angle_deg)
             start_angle = base_ray_angle - (fov_rad / 2)
             
@@ -553,10 +606,17 @@ class SumoEnv:
             else:
                 edge_readings.append(0.0) # Đen hoặc ngoài vòng trắng (An toàn hoặc ra ngoài)
 
-        # 3. IMU Readings
+        # 3. IMU Readings (thêm rung nền cơ khí LSM6DS3 nếu cấu hình imu_noise_g > 0)
+        imu_noise_g = float(getattr(viewer.motor_cfg, "imu_noise_g", 0.0))
+        ax_norm = viewer.accel_x / MAX_ACCEL_OBS
+        ay_norm = viewer.accel_y / MAX_ACCEL_OBS
+        if imu_noise_g > 0.0:
+            ax_norm += float(np.random.normal(0.0, imu_noise_g / 10.0))
+            ay_norm += float(np.random.normal(0.0, imu_noise_g / 10.0))
+
         imu_readings = [
-            np.clip(viewer.accel_x / MAX_ACCEL_OBS, -1.0, 1.0),
-            np.clip(viewer.accel_y / MAX_ACCEL_OBS, -1.0, 1.0),
+            np.clip(ax_norm, -1.0, 1.0),
+            np.clip(ay_norm, -1.0, 1.0),
             np.clip(viewer.pitch / MAX_PITCH, -1.0, 1.0),
             np.clip(viewer.roll / MAX_PITCH, -1.0, 1.0),
             1.0 if viewer.impact_detected else 0.0
@@ -587,20 +647,15 @@ class SumoEnv:
 
         out_flags = [False, False]
         for idx, r in enumerate(self.robots):
-            rad = math.radians(r.angle)
-            # Tính tọa độ bánh bên trái và bánh bên phải (nằm ở 2 bên hông theo chiều vuông góc hướng tiến)
-            dx = (r.width / 2.0) * math.sin(rad)
-            dy = (r.width / 2.0) * math.cos(rad)
-            
-            x_L, y_L = r.x - dx, r.y + dy
-            x_R, y_R = r.x + dx, r.y - dy
-            
+            # Dùng tọa độ 2 bánh thực tế (đã tính wheel_pos_offset & wheel_track_m từ CAD)
+            (x_L, y_L), (x_R, y_R) = r.get_wheel_world_positions()
             dist_L = math.hypot(x_L, y_L)
             dist_R = math.hypot(x_R, y_R)
             dist_center = math.hypot(r.x, r.y)
-            
-            # Thua cuộc khi: CẢ HAI bánh xe đều vượt quá biên trắng OR 2/3 thân xe lọt ra ngoài biên trắng
-            if (dist_L > self.ARENA_RADIUS and dist_R > self.ARENA_RADIUS) or (dist_center > self.ARENA_RADIUS + r.width / 6.0):
+
+            # Luật UTC: Thua nếu rơi sàn (2 bánh vượt biên hoặc 2/3 thân ra ngoài) HOẶC bị lật ngã
+            tipped_over = (abs(r.pitch) >= TIP_OVER_ANGLE_DEG) or (abs(r.roll) >= TIP_OVER_ANGLE_DEG)
+            if (dist_L > self.ARENA_RADIUS and dist_R > self.ARENA_RADIUS) or (dist_center > self.ARENA_RADIUS + r.width / 6.0) or tipped_over:
                 out_flags[idx] = True
 
         if out_flags[0] and out_flags[1]:
@@ -654,6 +709,9 @@ class SumoEnv:
             "r1_lifted_rear": self.r1_lift_rear_steps >= 10,
             "r2_lifted_front": self.r2_lift_front_steps >= 10,
             "r2_lifted_rear": self.r2_lift_rear_steps >= 10,
+            "r1_lifting": self.robot1.is_lifting_opponent,
+            "r2_lifting": self.robot2.is_lifting_opponent,
+            "arena_friction_scale": self.arena_friction_scale,
         }
 
         # Cập nhật lại khoảng cách trước đó
