@@ -426,10 +426,14 @@ class SumoRenderer:
             self._draw_bidirectional_bar(lbl, rpm_r, max_rpm, anchor_x, y, align, gap=155)
             y += 16
 
-            # Heat
+            # Heat (Motor + Driver overload / Static Lock status)
             heat = robot.stall_heat
-            lbl = f"Heat: {heat * 100:.0f}%"
-            self._draw_status_bar(lbl, heat, (200, 180, 0), (255, 0, 0), anchor_x, y, align, gap=155)
+            drv_heat = getattr(robot, "driver_heat", 0.0)
+            pwr_pct = int(round(getattr(robot, "thermal_power_scale", 1.0) * 100))
+            lock_tag = " [LOCK]" if getattr(robot, "is_static_locked", False) else ""
+            pwr_tag = f" {pwr_pct}%" if pwr_pct < 99 else ""
+            lbl = f"Heat:{heat * 100:.0f}%{pwr_tag}{lock_tag}"
+            self._draw_status_bar(lbl, max(heat, drv_heat), (200, 180, 0), (255, 0, 0), anchor_x, y, align, gap=155)
             y += 25
             
             self.ui_y_cursors[i] = y

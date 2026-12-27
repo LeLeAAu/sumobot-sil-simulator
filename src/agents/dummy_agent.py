@@ -28,15 +28,16 @@ class SystemData:
         self.edgeDetect = False
 
 class DummyAgent:
-    def __init__(self):
+    def __init__(self, power_scale: float = 1.0):
+        self.power_scale = max(0.25, min(1.0, float(power_scale)))
         # ---- Cấu hình ngưỡng ----
         self.CONF_ENY    = 79   # cm — Ngưỡng thấy địch
         self.STRIKE_DIST = 40   # cm — Ngưỡng lao vào tấn công
         
-        # ---- Giới hạn công lực ----
+        # ---- Giới hạn công lực (hỗ trợ Curriculum Learning: 0.5 = Easy, 1.0 = Full) ----
         self.PWM_MAX       = 255
-        self.PWM_HALF      = 255  # 
-        self.PWM_TURN      = 128   # Tốc độ xoay tìm kiếm
+        self.PWM_HALF      = int(round(255 * self.power_scale))
+        self.PWM_TURN      = max(90, int(round(128 * self.power_scale)))   # Tốc độ xoay tìm kiếm
 
         # ---- FSM state ----
         self.current_state    = RobotState.SEARCH_ENEMY
@@ -56,7 +57,7 @@ class DummyAgent:
         return RobotState.name(self.current_state)
 
     def reset(self):
-        self.__init__()
+        self.__init__(power_scale=self.power_scale)
 
     # ==========================================================
     # VÒNG LẶP CHÍNH

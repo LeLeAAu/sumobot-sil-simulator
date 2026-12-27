@@ -157,6 +157,7 @@ class SumoEnv:
         for r in self.robots:
             r.impact_detected = False
             r.is_lifting_opponent = False
+            r.is_static_locked = False
             # Ma sát sàn đấu thay đổi khi bánh đè lên viền sơn trắng bóng
             (xL, yL), (xR, yR) = r.get_wheel_world_positions()
             on_white = (math.hypot(xL, yL) > black_radius) or (math.hypot(xR, yR) > black_radius)
@@ -175,6 +176,8 @@ class SumoEnv:
                 r.compute_kinematics()
 
             step_collision = self._handle_collisions()
+            for r in self.robots:
+                r.is_in_contact = step_collision
             if step_collision:
                 is_collision = True
                 self.has_collision_occurred = True
@@ -248,29 +251,55 @@ class SumoEnv:
             eff_m1 = base_eff_m1 * resist1
             eff_m2 = base_eff_m2 * resist2
 
-            # --- WORM GEAR LOCK: Tăng khối lượng biểu kiến khi bánh bị khóa cơ học ---
-            # Khi throttle ≈ 0, worm gear khóa bánh → robot kháng đẩy mạnh hơn nhiều
-            # Đây là cách đúng vì apply_impulse() bypass worm gear braking force
+            # Vận tốc tại trọng tâm (Tính trước để xét cả breakaway static lock lẫn hiệu ứng mặt nêm)
+            gv1 = get_robot_global_velocity(self.robot1)
+            gv2 = get_robot_global_velocity(self.robot2)
+            speed_r1_attack = np.dot(gv1, axis)
+            speed_r2_attack = -np.dot(gv2, axis)
+            v_closing_mps = (speed_r1_attack + speed_r2_attack) * (PHYSICS_HZ / M_TO_PX)
+
+            # Nếu đâm nhanh từ xa (v_closing >= WORM_BREAKAWAY_SPEED_MPS) -> xung va chạm phá vỡ ma sát tĩnh (tỷ lệ theo xung tốc độ)
+            if v_closing_mps >= WORM_BREAKAWAY_SPEED_MPS:
+                break_ticks = int(min(180, 90 + (v_closing_mps - WORM_BREAKAWAY_SPEED_MPS) * 200.0))
+                self.robot1.static_lock_broken_ticks = max(self.robot1.static_lock_broken_ticks, break_ticks)
+                self.robot2.static_lock_broken_ticks = max(self.robot2.static_lock_broken_ticks, break_ticks)
+
+            # --- WORM GEAR BREAKAWAY STATIC LOCK (Vật lý thực tế từ trận V1) ---
+            # Khi xe worm-gear phanh đứng yên trên nền đen nhám, mặt đối mặt:
+            # - Địch đẩy lì (bánh xoay trít ở μ_k < μ_s) cực khó đẩy lùi -> địch bị ghìm kẹt và nóng motor/driver.
+            # - Ngược lại: đâm nhanh từ xa (phá khóa tĩnh), hớt gầm, chọc hông hoặc đẩy lên vạch trắng trơn sẽ phá được thế khóa!
             def _is_worm_locked(robot):
-                if not robot.motor_cfg.worm_gear: return False
+                if not robot.motor_cfg.worm_gear:
+                    return False
                 l = abs(robot.last_v_target + robot.last_omega_target)
                 r = abs(robot.last_v_target - robot.last_omega_target)
                 return l < MOTOR_DEADBAND and r < MOTOR_DEADBAND
 
-            WG_MASS_MULT = 15.0  # Tăng lên 15× để mô phỏng chính xác độ khóa cứng tuyệt đối của trục vít Worm Gear thực tế
-            if _is_worm_locked(self.robot1) and abs(dot1_raw) > 0.8: 
-                eff_m1 *= WG_MASS_MULT
-            if _is_worm_locked(self.robot2) and abs(dot2_raw) > 0.8: 
-                eff_m2 *= WG_MASS_MULT
+            def _apply_static_lock_mult(defender, attacker, dot_def, eff_m):
+                v_def_mps = abs(defender.v) * (PHYSICS_HZ / M_TO_PX)
+                can_lock = (
+                    _is_worm_locked(defender)
+                    and abs(dot_def) > 0.80
+                    and defender.static_lock_broken_ticks == 0
+                    and defender.normal_load_scale >= 0.90
+                    and defender.surface_friction_scale >= 0.92
+                    and v_def_mps < 0.08
+                )
+                if not can_lock:
+                    defender.is_static_locked = False
+                    return eff_m
+                defender.is_static_locked = True
+                attacker_weak = (
+                    attacker.is_slipping_L
+                    or attacker.is_slipping_R
+                    or getattr(attacker, "thermal_power_scale", 1.0) < 0.85
+                )
+                return eff_m * (25.0 if attacker_weak else 2.2)
 
+            eff_m1 = _apply_static_lock_mult(self.robot1, self.robot2, dot1_raw, eff_m1)
+            eff_m2 = _apply_static_lock_mult(self.robot2, self.robot1, dot2_raw, eff_m2)
 
-            # Vận tốc tại trọng tâm (Tính trước để xét hiệu ứng mặt nêm)
-            gv1 = get_robot_global_velocity(self.robot1)
-            gv2 = get_robot_global_velocity(self.robot2)
-            
             # --- HIỆU ỨNG MẶT NÊM & CHUYỂN TẢI TRỌNG (WEDGE / SCOOP EFFECT) ---
-            speed_r1_attack = np.dot(gv1, axis)
-            speed_r2_attack = -np.dot(gv2, axis)
             
             if speed_r1_attack + speed_r2_attack > -1.0:
                 throttle1 = self.robot1.last_v_target
@@ -285,34 +314,40 @@ class SumoEnv:
                           getattr(self.robot2.motor_cfg, "wedge_angle_deg", 45.0) * 0.05)
 
                 # Trường hợp 1: Hớt gầm chủ động (phanh/lùi chúi mũi vs địch lao tới)
-                # Trường hợp 2: Cả 2 cùng ủi nhưng 1 bên có lưỡi thấp/sắc hơn rõ rệt (chênh > 0.8mm)
+                # Trường hợp 2: Cả 2 cùng ủi nhưng 1 bên có lưỡi thấp/sắc hơn rõ rệt (chênh > 2.0mm, tránh khóa chui gầm ảo khi 2 xe ngang lưỡi)
                 r2_scoops_r1 = (
                     (throttle2 < 0.0 and throttle1 > 0.5 and dot2_raw > 0.8) or
-                    (dot2_raw > 0.75 and (h1_eff - h2_eff) > 0.8 and (throttle2 > 0.2 or speed_r2_attack > 0.2))
+                    (dot2_raw > 0.75 and (h1_eff - h2_eff) > 2.0 and (throttle2 > 0.2 or speed_r2_attack > 0.2))
                 )
                 r1_scoops_r2 = (
                     (throttle1 < 0.0 and throttle2 > 0.5 and dot1_raw > 0.8) or
-                    (dot1_raw > 0.75 and (h2_eff - h1_eff) > 0.8 and (throttle1 > 0.2 or speed_r1_attack > 0.2))
+                    (dot1_raw > 0.75 and (h2_eff - h1_eff) > 2.0 and (throttle1 > 0.2 or speed_r1_attack > 0.2))
                 )
 
                 if r2_scoops_r1 and not r1_scoops_r2:
-                    eff_m1 *= 0.20
-                    self.robot1.normal_load_scale = 0.35   # R1 bị bổng bánh -> mất độ bám
-                    self.robot2.normal_load_scale = 1.35   # R2 được đè thêm tải trọng -> bám chặt hơn
+                    eff_m1 *= 0.55
+                    # Bánh dẫn động nằm ở phía sau nên khi bị hớt mũi vẫn giữ ~60% tải trọng bám sàn
+                    self.robot1.normal_load_scale = 0.60
+                    self.robot2.normal_load_scale = 1.20
                     self.robot2.is_lifting_opponent = True
+                    # Mũi xe bị nâng tối đa xấp xỉ góc nêm đối thủ (~18°–26°), không cộng vô hạn gây lật ảo
+                    w2_angle = getattr(self.robot2.motor_cfg, "wedge_angle_deg", 30.0)
+                    target_pitch = min(28.0, max(16.0, w2_angle * 0.75))
                     if dot1_raw < -0.3:
-                        self.robot1.pitch -= 10.0 # R1 bị bổng đuôi
+                        self.robot1.pitch += (-target_pitch - self.robot1.pitch) * 0.30
                     else:
-                        self.robot1.pitch += 10.0 # R1 bị bổng mũi
+                        self.robot1.pitch += (target_pitch - self.robot1.pitch) * 0.30
                 elif r1_scoops_r2 and not r2_scoops_r1:
-                    eff_m2 *= 0.20
-                    self.robot2.normal_load_scale = 0.35
-                    self.robot1.normal_load_scale = 1.35
+                    eff_m2 *= 0.55
+                    self.robot2.normal_load_scale = 0.60
+                    self.robot1.normal_load_scale = 1.20
                     self.robot1.is_lifting_opponent = True
+                    w1_angle = getattr(self.robot1.motor_cfg, "wedge_angle_deg", 30.0)
+                    target_pitch = min(28.0, max(16.0, w1_angle * 0.75))
                     if dot2_raw < -0.3:
-                        self.robot2.pitch -= 10.0 # R2 bị bổng đuôi
+                        self.robot2.pitch += (-target_pitch - self.robot2.pitch) * 0.30
                     else:
-                        self.robot2.pitch += 10.0 # R2 bị bổng mũi
+                        self.robot2.pitch += (target_pitch - self.robot2.pitch) * 0.30
             total_eff = eff_m1 + eff_m2
 
             # --- DYNAMICS (ANGULAR IMPULSE) ---
@@ -323,12 +358,26 @@ class SumoEnv:
             r1 = contact_p - np.array([self.robot1.x, self.robot1.y])
             r2 = contact_p - np.array([self.robot2.x, self.robot2.y])
 
-            # Positional correction
-            push = axis * (overlap + 0.1)
-            self.robot1.x -= push[0] * (eff_m2 / total_eff)
-            self.robot1.y -= push[1] * (eff_m2 / total_eff)
-            self.robot2.x += push[0] * (eff_m1 / total_eff)
-            self.robot2.y += push[1] * (eff_m1 / total_eff)
+            # Positional correction (chống trôi lùi ảo SAT overlap khi một xe đang giữ khóa ma sát tĩnh [LOCK])
+            push = axis * (overlap + 0.01)
+            r1_anchored = self.robot1.is_static_locked and not self.robot2.is_static_locked and (
+                self.robot2.is_slipping_L or self.robot2.is_slipping_R or getattr(self.robot2, "thermal_power_scale", 1.0) < 0.85
+            )
+            r2_anchored = self.robot2.is_static_locked and not self.robot1.is_static_locked and (
+                self.robot1.is_slipping_L or self.robot1.is_slipping_R or getattr(self.robot1, "thermal_power_scale", 1.0) < 0.85
+            )
+            if r2_anchored:
+                sep_r1, sep_r2 = 1.0, 0.0
+            elif r1_anchored:
+                sep_r1, sep_r2 = 0.0, 1.0
+            else:
+                sep_r1 = eff_m2 / total_eff
+                sep_r2 = eff_m1 / total_eff
+
+            self.robot1.x -= push[0] * sep_r1
+            self.robot1.y -= push[1] * sep_r1
+            self.robot2.x += push[0] * sep_r2
+            self.robot2.y += push[1] * sep_r2
             
             # Vận tốc tuyệt đối tại điểm tiếp xúc: v_contact = v_com + (omega x r)
             # Trong 2D: (omega x r) = [-omega * ry, omega * rx]
@@ -381,9 +430,10 @@ class SumoEnv:
                     self.robot2.impact_detected = True
                     self.robot1.was_impacted = True
                     self.robot2.was_impacted = True
-                    # If hit sideways (dot is small), bump the roll
-                    if dot1_raw < 0.5: self.robot1.roll += impulse_mag * 5.0
-                    if dot2_raw < 0.5: self.robot2.roll += impulse_mag * 5.0
+                    # If hit sideways (dot is small), bump the roll realistically (capped so normal bumps don't fake-flip)
+                    roll_bump = min(15.0, impulse_mag * 2.5)
+                    if dot1_raw < 0.5: self.robot1.roll = min(35.0, self.robot1.roll + roll_bump)
+                    if dot2_raw < 0.5: self.robot2.roll = min(35.0, self.robot2.roll + roll_bump)
 
                 # Áp dụng xung lực tuyến tính
                 self.robot1.apply_impulse(total_impulse1, eff_m1)
@@ -646,6 +696,7 @@ class SumoEnv:
         r2_dist = math.hypot(self.robot2.x, self.robot2.y)
 
         out_flags = [False, False]
+        out_reasons = ["", ""]
         for idx, r in enumerate(self.robots):
             # Dùng tọa độ 2 bánh thực tế (đã tính wheel_pos_offset & wheel_track_m từ CAD)
             (x_L, y_L), (x_R, y_R) = r.get_wheel_world_positions()
@@ -654,19 +705,32 @@ class SumoEnv:
             dist_center = math.hypot(r.x, r.y)
 
             # Luật UTC: Thua nếu rơi sàn (2 bánh vượt biên hoặc 2/3 thân ra ngoài) HOẶC bị lật ngã
-            tipped_over = (abs(r.pitch) >= TIP_OVER_ANGLE_DEG) or (abs(r.roll) >= TIP_OVER_ANGLE_DEG)
-            if (dist_L > self.ARENA_RADIUS and dist_R > self.ARENA_RADIUS) or (dist_center > self.ARENA_RADIUS + r.width / 6.0) or tipped_over:
+            if abs(r.pitch) >= TIP_OVER_ANGLE_DEG:
                 out_flags[idx] = True
+                out_reasons[idx] = f"TIP_OVER_PITCH({r.pitch:.1f}deg)"
+            elif abs(r.roll) >= TIP_OVER_ANGLE_DEG:
+                out_flags[idx] = True
+                out_reasons[idx] = f"TIP_OVER_ROLL({r.roll:.1f}deg)"
+            elif dist_L > self.ARENA_RADIUS and dist_R > self.ARENA_RADIUS:
+                out_flags[idx] = True
+                out_reasons[idx] = "RING_OUT_WHEELS"
+            elif dist_center > self.ARENA_RADIUS + r.width / 6.0:
+                out_flags[idx] = True
+                out_reasons[idx] = "RING_OUT_CENTER"
 
+        win_reason = "ONGOING"
         if out_flags[0] and out_flags[1]:
             self.done = True
-            winner = 0  # Cả hai rơi cùng lúc -> Hòa
+            winner = 0  # Cả hai rơi/lật cùng lúc -> Hòa
+            win_reason = f"DRAW_SIMULTANEOUS(R1:{out_reasons[0]}, R2:{out_reasons[1]})"
         elif out_flags[0]:
             self.done = True
             winner = 2
+            win_reason = f"R1_{out_reasons[0]}"
         elif out_flags[1]:
             self.done = True
             winner = 1
+            win_reason = f"R2_{out_reasons[1]}"
 
         # Check Robot 1 pitch
         if self.robot1.pitch > 15.0:
@@ -692,6 +756,7 @@ class SumoEnv:
 
         info = {
             "winner": winner,
+            "win_reason": win_reason,
             "steps": self.steps,
             "r1_dist": r1_dist,
             "r2_dist": r2_dist,
@@ -699,6 +764,10 @@ class SumoEnv:
             "r2_dist_prev": self.r2_dist_prev,
             "r1_stall_heat": self.robot1.stall_heat,
             "r2_stall_heat": self.robot2.stall_heat,
+            "r1_driver_heat": self.robot1.driver_heat,
+            "r2_driver_heat": self.robot2.driver_heat,
+            "r1_static_locked": self.robot1.is_static_locked,
+            "r2_static_locked": self.robot2.is_static_locked,
             "r1_slipping": self.robot1.is_slipping_L or self.robot1.is_slipping_R,
             "r2_slipping": self.robot2.is_slipping_L or self.robot2.is_slipping_R,
             "r1_action": self.last_action1,

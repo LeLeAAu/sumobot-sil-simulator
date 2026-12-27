@@ -116,11 +116,18 @@ class SumoRobot:
         self.lr_gain_R = 1.0
         self._update_motor_physics()
 
-        # Stall Thermal state
+        # Stall & Driver Thermal state
         self.stall_heat  = 0.0
         self.stall_heat_L = 0.0
         self.stall_heat_R = 0.0
+        self.driver_heat = 0.0
+        self.thermal_power_scale = 1.0
         self.is_stalling = False
+
+        # Trạng thái tiếp xúc & phá khóa ma sát tĩnh worm-gear
+        self.is_in_contact = False
+        self.static_lock_broken_ticks = 0
+        self.is_static_locked = False
         
         # --- Trễ vi điều khiển (Control Latency) ---
         self.latency_ticks = 1  # Trễ tick mô phỏng
@@ -198,11 +205,11 @@ class SumoRobot:
         # Lốp càng mềm, độ lún càng cao -> Hao hụt động năng càng lớn (Mũ 0.9).
         self.rolling_resist_multiplier = (ref_shore_A / safe_shore) ** 0.9
 
-    def _update_motor_current(self, i_old: float, duty_sign: float, duty_norm: float, 
-                              v_supply: float, rpm: float) -> tuple[float, float, bool]:
+    def _update_motor_current(self, i_old: float, duty_sign: float, duty_norm: float,
+                              v_supply: float, rpm: float, heat: float = 0.0) -> tuple[float, float, bool]:
         """
         Tính dòng điện motor I bằng việc giải PT vi phân mạch RL:
-        V_eff = I*R + L*(di/dt) + E
+        V_eff = I*R(T) + L*(di/dt) + E
         """
         drv = self.driver_cfg
         mot = self.motor_cfg
@@ -218,8 +225,10 @@ class SumoRobot:
         omega_rad_s = rpm * (2 * math.pi / 60.0)
         v_back_emf  = self._ke * omega_rad_s
 
-        # Tổng trở = R_motor + R_bridge
-        r_total  = self._r_motor + drv.bridge_resistance_ohm
+        # Điện trở dây đồng tăng theo nhiệt độ cuộn dây R(T) = R0 * (1 + gain * heat)
+        temp_gain = getattr(mot, "winding_temp_resistance_gain", 0.35)
+        r_motor_eff = self._r_motor * (1.0 + temp_gain * max(0.0, min(1.0, heat)))
+        r_total  = r_motor_eff + drv.bridge_resistance_ohm
         
         # Dòng điện mục tiêu ở trạng thái xác lập (Steady-state)
         i_steady = (v_eff - v_back_emf) / r_total
@@ -291,15 +300,24 @@ class SumoRobot:
         
         # Đặt mức công suất tối thiểu dựa trên loại hộp số
         if self.motor_cfg.worm_gear:
-            min_power = 0.2  # Tụt công suất thê thảm
+            min_power = 0.25  # Hộp số trục vít nóng -> suy giảm công suất rõ rệt còn 25%
         else:
-            min_power = 0.8  # Giữ được sức mạnh tốt hơn nhiều
+            min_power = 0.65  # Hộp số hành tinh / bánh răng thẳng chịu nhiệt tốt hơn
 
         return 1.0 - (1.0 - min_power) * (heat - start) / (1.0 - start)
 
+    def _get_driver_thermal_derating(self) -> float:
+        """Hệ số giảm công suất do Driver IC quá nhiệt (BTS7960 25A hiếm khi tụt; L298N/TB6612 tụt mạnh)."""
+        drv = self.driver_cfg
+        start = getattr(drv, "driver_derating_start", 0.65)
+        if self.driver_heat < start:
+            return 1.0
+        min_p = getattr(drv, "driver_derating_min", 0.30)
+        return 1.0 - (1.0 - min_p) * (self.driver_heat - start) / max(1e-6, 1.0 - start)
+
     def _get_thermal_derating(self) -> float:
-        """Hệ số công suất còn lại do nhiệt của xe (dành cho tương thích ngược)."""
-        return self._get_thermal_derating_for(self.stall_heat)
+        """Hệ số công suất còn lại do nhiệt của xe (kết hợp cả motor & driver)."""
+        return self._get_thermal_derating_for(self.stall_heat) * self._get_driver_thermal_derating()
 
     # ------------------------------------------------------------------
     # Public interface
@@ -413,6 +431,10 @@ class SumoRobot:
         avg_duty_norm  = (l_duty_norm + r_duty_norm) / 2.0
         self.duty_cycle = avg_duty_norm
 
+        # Đếm ngược thời gian bị phá khóa ma sát tĩnh sau cú đâm mạnh từ xa
+        if self.static_lock_broken_ticks > 0:
+            self.static_lock_broken_ticks -= 1
+
         # ============================================================
         # 2. ĐỘNG HỌC TỪNG BÁNH (TANK-DRIVE PHYSICS theo đúng wheel_track_m thật)
         # ============================================================
@@ -421,13 +443,13 @@ class SumoRobot:
         v_L_px = self.v + self.omega * half_track_px
         v_R_px = self.v - self.omega * half_track_px
 
-        def get_wheel_force(duty_norm, duty_sign, v_wheel_px, i_old, derating, lr_gain):
+        def get_wheel_force(duty_norm, duty_sign, v_wheel_px, i_old, heat, derating, lr_gain):
             v_ms = v_wheel_px * (PHYSICS_HZ / M_TO_PX)
             rpm = (v_ms / (2 * math.pi * self.wheel_radius)) * 60.0
-            
-            # Giải mạch RL lấy dòng i_new (có dấu)
-            i_new, v_eff_abs, cutoff = self._update_motor_current(i_old, duty_sign, duty_norm, v_supply, rpm)
-            
+
+            # Giải mạch RL lấy dòng i_new (có dấu) với điện trở đồng tăng theo nhiệt độ
+            i_new, v_eff_abs, cutoff = self._update_motor_current(i_old, duty_sign, duty_norm, v_supply, rpm, heat=heat)
+
             # Phanh thụ động khi không cấp điện hoặc driver cắt (worm-gear tự khóa / gear backdrive friction)
             if duty_norm < 1e-3 or cutoff:
                 i_new = 0.0
@@ -437,7 +459,10 @@ class SumoRobot:
                     brake_factor = max(0.0, min(1.0, self.motor_cfg.gear_backdrive_friction))
 
                 if brake_factor > 0.0 and abs(v_wheel_px) > 1e-9:
-                    f_max = (STATIC_FRICTION_COEFF * self.grip_multiplier * self.surface_friction_scale *
+                    # Nếu đang bị cú đâm nhanh phá khóa tĩnh -> trượt trên ma sát động (0.65x);
+                    # nếu giữ nguyên thế phanh -> giữ toàn bộ ma sát tĩnh μ_s
+                    mu_brake = (STATIC_FRICTION_COEFF * 0.65) if self.static_lock_broken_ticks > 0 else STATIC_FRICTION_COEFF
+                    f_max = (mu_brake * self.grip_multiplier * self.surface_friction_scale *
                              self.normal_load_scale * (self.mass / 2.0) * GRAVITY_MPS2 * brake_factor)
                     f_stop = abs(v_ms) * (self.mass / 2.0) * PHYSICS_HZ
                     f_brake = min(f_max, f_stop)
@@ -450,24 +475,26 @@ class SumoRobot:
                 torque_mag = self._kt * (i_abs - self.motor_cfg.no_load_current_a) * lr_gain
             else:
                 torque_mag = 0.0
-            
-            # Khử định mức nhiệt riêng cho bánh xe
+
+            # Khử định mức nhiệt (Motor + Driver)
             torque_mag *= derating
-            
+
             torque_nm = math.copysign(torque_mag, i_new)
 
             # Lực kéo từ bánh (N)
             force_n = torque_nm / self.wheel_radius
-            
+
             return force_n, i_new, v_eff_abs, cutoff
 
-        # Lấy hệ số giảm công suất từ nhiệt tích lũy ở tick trước
-        derating_L = self._get_thermal_derating_for(self.stall_heat_L)
-        derating_R = self._get_thermal_derating_for(self.stall_heat_R)
+        # Lấy hệ số giảm công suất từ nhiệt tích lũy ở tick trước (Motor x Driver)
+        drv_derating = self._get_driver_thermal_derating()
+        derating_L = self._get_thermal_derating_for(self.stall_heat_L) * drv_derating
+        derating_R = self._get_thermal_derating_for(self.stall_heat_R) * drv_derating
+        self.thermal_power_scale = min(derating_L, derating_R)
 
         # Tính lực từng bánh và cập nhật state dòng điện giả định chưa trượt
-        F_L, self.i_L, v_mot_L, cut_L = get_wheel_force(l_duty_norm, l_sign, v_L_px, self.i_L, derating_L, self.lr_gain_L)
-        F_R, self.i_R, v_mot_R, cut_R = get_wheel_force(r_duty_norm, r_sign, v_R_px, self.i_R, derating_R, self.lr_gain_R)
+        F_L, self.i_L, v_mot_L, cut_L = get_wheel_force(l_duty_norm, l_sign, v_L_px, self.i_L, self.stall_heat_L, derating_L, self.lr_gain_L)
+        F_R, self.i_R, v_mot_R, cut_R = get_wheel_force(r_duty_norm, r_sign, v_R_px, self.i_R, self.stall_heat_R, derating_R, self.lr_gain_R)
 
         # ============================================================
         # 4. KINEMATICS & TRACTION CIRCLE (Xử lý trượt bánh trước để cập nhật dòng điện thực tế)
@@ -491,18 +518,25 @@ class SumoRobot:
         if is_shocked:
             self.was_impacted = False
 
-        # Xử lý trượt bánh trái (khi shock, ngưỡng bám hạ từ static xuống kinetic, không khuếch đại lực 0)
-        slip_limit = max_f_kinetic if is_shocked else max_f_static
+        v_L_ms = v_L_px * (PHYSICS_HZ / M_TO_PX)
+        v_R_ms = v_R_px * (PHYSICS_HZ / M_TO_PX)
+
+        # Xử lý trượt bánh trái (khi kẹt mặt đối mặt với đối thủ, bánh giật stick-slip nên dòng vẫn cao ~85% stall)
+        slip_limit = max_f_kinetic if (is_shocked or self.static_lock_broken_ticks > 0) else max_f_static
         if abs(F_L) > slip_limit:
             F_L = math.copysign(max_f_kinetic, F_L)
             self.is_slipping_L = True
             
-            # Cập nhật dòng điện thực tế khi bánh xe xoay trít (slipping) -> dòng giảm do ma sát động giới hạn tải
+            # Khi kẹt mặt đối mặt (in_contact & tốc độ bánh ~0), motor vẫn kéo dòng tải nặng ~85% stall
             if not cut_L and l_duty_norm > 1e-3:
                 t_kinetic = max_f_kinetic * self.wheel_radius
                 i_slip = (t_kinetic / self._kt) + cfg.no_load_current_a
-                i_max = v_mot_L / (self._r_motor + drv.bridge_resistance_ohm)
-                self.i_L = math.copysign(min(i_max, i_slip), l_sign)
+                i_pinned_ratio = 0.85 if (self.is_in_contact and abs(v_L_ms) < 0.15) else 0.35
+                i_load = max(i_slip, i_pinned_ratio * abs(self.i_L))
+                temp_gain = getattr(cfg, "winding_temp_resistance_gain", 0.35)
+                r_l = self._r_motor * (1.0 + temp_gain * self.stall_heat_L) + drv.bridge_resistance_ohm
+                i_max = v_mot_L / r_l
+                self.i_L = math.copysign(min(i_max, i_load), l_sign)
         else:
             self.is_slipping_L = False
 
@@ -511,14 +545,26 @@ class SumoRobot:
             F_R = math.copysign(max_f_kinetic, F_R)
             self.is_slipping_R = True
             
-            # Cập nhật dòng điện thực tế khi bánh xe xoay trít (slipping)
+            # Khi kẹt mặt đối mặt (in_contact & tốc độ bánh ~0), motor vẫn kéo dòng tải nặng ~85% stall
             if not cut_R and r_duty_norm > 1e-3:
                 t_kinetic = max_f_kinetic * self.wheel_radius
                 i_slip = (t_kinetic / self._kt) + cfg.no_load_current_a
-                i_max = v_mot_R / (self._r_motor + drv.bridge_resistance_ohm)
-                self.i_R = math.copysign(min(i_max, i_slip), r_sign)
+                i_pinned_ratio = 0.85 if (self.is_in_contact and abs(v_R_ms) < 0.15) else 0.35
+                i_load = max(i_slip, i_pinned_ratio * abs(self.i_R))
+                temp_gain = getattr(cfg, "winding_temp_resistance_gain", 0.35)
+                r_r = self._r_motor * (1.0 + temp_gain * self.stall_heat_R) + drv.bridge_resistance_ohm
+                i_max = v_mot_R / r_r
+                self.i_R = math.copysign(min(i_max, i_load), r_sign)
         else:
             self.is_slipping_R = False
+
+        # Nếu motor hoặc driver đang quá nhiệt (derating < 1.0), suy giảm trực tiếp lực đẩy hữu ích
+        # (mô phỏng mất lực do cuộn dây/chổi than nóng, sụt hiệu suất trục vít và thermal foldback —
+        # tránh lỗi motor 5840-31zy dư torque 9x bị clamp về cùng max_f_kinetic dù đã nóng 100%)
+        if not cut_L and l_duty_norm >= 1e-3 and derating_L < 1.0:
+            F_L *= derating_L
+        if not cut_R and r_duty_norm >= 1e-3 and derating_R < 1.0:
+            F_R *= derating_R
 
         # Cập nhật telemetry dòng điện thực tế
         self.motor_current_a = abs(self.i_L) + abs(self.i_R)
@@ -526,45 +572,55 @@ class SumoRobot:
         self.driver_cutoff = cut_L or cut_R
 
         # ============================================================
-        # 3. STALL HEAT UPDATE (Cập nhật nhiệt độ stall của từng động cơ)
+        # 3. MOTOR I²R & DRIVER THERMAL UPDATE (Quá tải thật khi đẩy lì mặt đối mặt)
         # ============================================================
-        v_L_ms = v_L_px * (PHYSICS_HZ / M_TO_PX)
-        v_R_ms = v_R_px * (PHYSICS_HZ / M_TO_PX)
         rpm_L = (v_L_ms / (2 * math.pi * self.wheel_radius)) * 60.0
         rpm_R = (v_R_ms / (2 * math.pi * self.wheel_radius)) * 60.0
 
-        # Trạng thái stall Left motor
         v_ratio_L = max(0.0, v_mot_L / cfg.nominal_voltage) if cfg.nominal_voltage > 0 else 0.0
         no_load_rpm_eff_L = cfg.no_load_rpm * v_ratio_L
         threshold_rpm_L = cfg.stall_speed_fraction * no_load_rpm_eff_L
-        
-        # Nếu bánh đang trượt (xoay trít), nó không bị kẹt cơ học (not is_slipping_L)
-        is_stalling_L = (l_duty_norm > cfg.stall_throttle_threshold and
-                         no_load_rpm_eff_L > 1e-6 and
-                         abs(rpm_L) < threshold_rpm_L and
-                         not self.is_slipping_L)
 
-        if is_stalling_L:
-            self.stall_heat_L = min(1.0, self.stall_heat_L + cfg.stall_heat_rate)
-        else:
-            self.stall_heat_L = max(0.0, self.stall_heat_L - cfg.cool_rate)
-
-        # Trạng thái stall Right motor
         v_ratio_R = max(0.0, v_mot_R / cfg.nominal_voltage) if cfg.nominal_voltage > 0 else 0.0
         no_load_rpm_eff_R = cfg.no_load_rpm * v_ratio_R
         threshold_rpm_R = cfg.stall_speed_fraction * no_load_rpm_eff_R
-        
-        is_stalling_R = (r_duty_norm > cfg.stall_throttle_threshold and
-                         no_load_rpm_eff_R > 1e-6 and
-                         abs(rpm_R) < threshold_rpm_R and
-                         not self.is_slipping_R)
 
+        i_overload_thresh = 1.25 * cfg.rated_current_a
+        i_stall_ref = max(0.5, cfg.stall_current_a)
+
+        is_stalling_L = (
+            abs(self.i_L) > i_overload_thresh
+            or (l_duty_norm > cfg.stall_throttle_threshold and no_load_rpm_eff_L > 1e-6
+                and abs(rpm_L) < threshold_rpm_L and (self.is_in_contact or not self.is_slipping_L))
+        )
+        if is_stalling_L:
+            ratio_L = abs(self.i_L) / i_stall_ref
+            self.stall_heat_L = min(1.0, self.stall_heat_L + cfg.stall_heat_rate * max(0.25, ratio_L * ratio_L))
+        else:
+            self.stall_heat_L = max(0.0, self.stall_heat_L - cfg.cool_rate)
+
+        is_stalling_R = (
+            abs(self.i_R) > i_overload_thresh
+            or (r_duty_norm > cfg.stall_throttle_threshold and no_load_rpm_eff_R > 1e-6
+                and abs(rpm_R) < threshold_rpm_R and (self.is_in_contact or not self.is_slipping_R))
+        )
         if is_stalling_R:
-            self.stall_heat_R = min(1.0, self.stall_heat_R + cfg.stall_heat_rate)
+            ratio_R = abs(self.i_R) / i_stall_ref
+            self.stall_heat_R = min(1.0, self.stall_heat_R + cfg.stall_heat_rate * max(0.25, ratio_R * ratio_R))
         else:
             self.stall_heat_R = max(0.0, self.stall_heat_R - cfg.cool_rate)
 
-        # Expose trạng thái tổng hợp cho telemetry / tương thích ngược
+        # Cập nhật nhiệt Driver (BTS7960 continuous=25A rất mát; driver yếu 2-4A sẽ nóng và foldback nhanh)
+        i_cont = getattr(drv, "continuous_current_a", 25.0)
+        if self.motor_current_a > i_cont:
+            drv_excess = (self.motor_current_a - i_cont) / max(1.0, i_cont)
+            self.driver_heat = min(
+                1.0,
+                self.driver_heat + getattr(drv, "driver_heat_rate", 0.0014) * (0.5 + drv_excess * drv_excess),
+            )
+        else:
+            self.driver_heat = max(0.0, self.driver_heat - getattr(drv, "driver_cool_rate", 0.0005))
+
         self.stall_heat = max(self.stall_heat_L, self.stall_heat_R)
         self.is_stalling = is_stalling_L or is_stalling_R
 

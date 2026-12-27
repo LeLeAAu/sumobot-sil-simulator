@@ -1,146 +1,164 @@
 from src.env.config import ARENA_INNER_DIAMETER_M, M_TO_PX
 
 
-def get_reward(env, info, done, state_vec, is_collision):
+def get_reward(env, info, done, state_vec, is_collision, max_steps: float = 1000.0):
     # ==========================================
-    # 1. KẾT QUẢ TRẬN ĐẤU (TERMINAL REWARDS)
+    # 1. KẾT QUẢ TRẬN ĐẤU (SCALED TERMINAL REWARDS)
     # ==========================================
+    # Giữ thang điểm terminal vừa phải (~±25..35) để Critic học ổn định (không nổ MSE)
     if done:
-        winner = info.get("winner")
-        steps = info.get("steps", 1000)
-        max_steps = 1000.0
-        
-        time_ratio = min(1.0, steps / max_steps)
-        
+        winner = info.get("winner", 0)
+        steps = float(info.get("steps", max_steps))
+        time_ratio = min(1.0, steps / max(1.0, float(max_steps)))
+
         if winner == 1:
-            return float(150.0 + 250.0 * (1.0 - time_ratio))
+            return float(20.0 + 15.0 * (1.0 - time_ratio))
         if winner == 2:
-            return -200.0
-        return -150.0
+            return -25.0
+        # Hết giờ (Hòa) bị phạt nặng để triệt tiêu chiến thuật "nằm ườn câu giờ"
+        return -12.0
 
     r = 0.0
 
     # ==========================================
-    # 2. BÓC TÁCH STATE VECTOR
+    # 2. BÓC TÁCH STATE VECTOR (OBS_SIZE = 16)
     # ==========================================
-    v_fwd = state_vec[0]
-    omega = abs(state_vec[1])
-    
-    imu_accel_x = state_vec[2]
-    imu_accel_y = abs(state_vec[3]) 
-    
-    tof_front = state_vec[9] 
-    sees_opponent = min(state_vec[7:12]) < 1.0 
-    
-    edge_sensors = state_vec[12:16]
-    near_edge = sum(edge_sensors) > 0 
+    # [0]: v_fwd_norm (-1..1), [1]: omega_norm (-1..1; dương tăng góc -> về phía +45/+90)
+    # [2..6]: IMU (ax, ay, pitch, roll, impact)
+    # [7..11]: ToF [-90°, -45°, 0°(F), +45°, +90°] (0=sát, 1=mù)
+    # [12..15]: Edge [RR, FR, FL, RL] (1=trắng, 0=an toàn)
+    v_fwd = float(state_vec[0])
+    omega = float(state_vec[1])
+    abs_omega = abs(omega)
+
+    imu_accel_y = abs(float(state_vec[3]))
+
+    tof_m90 = float(state_vec[7])
+    tof_m45 = float(state_vec[8])
+    tof_front = float(state_vec[9])
+    tof_p45 = float(state_vec[10])
+    tof_p90 = float(state_vec[11])
+    min_tof = min(tof_m90, tof_m45, tof_front, tof_p45, tof_p90)
+    sees_opponent = min_tof < 0.99
+
+    edge_rr = float(state_vec[12]) > 0.5
+    edge_fr = float(state_vec[13]) > 0.5
+    edge_fl = float(state_vec[14]) > 0.5
+    edge_rl = float(state_vec[15]) > 0.5
+    front_edge = edge_fr or edge_fl
+    rear_edge = edge_rr or edge_rl
 
     # ==========================================
-    # 3. LOGIC DI CHUYỂN & BÁM ĐUỔI
+    # 3. SĂN MỤC TIÊU, XOAY ĐÚNG HƯỚNG & CHỐNG ĐỨNG IM
     # ==========================================
-    if v_fwd > 0.2 and tof_front < 0.8:
-        r += 0.03 * v_fwd * (1.0 - tof_front)
+    if sees_opponent:
+        neg_side = min(tof_m90, tof_m45)  # Địch ở góc âm (-45/-90) -> cần omega < 0
+        pos_side = min(tof_p45, tof_p90)  # Địch ở góc dương (+45/+90) -> cần omega > 0
 
-    # [FIXED] TUYỆT ĐỐI KHÔNG PHẠT KHI XOAY ĐẦU (Quét Radar)
-    # Xóa hoàn toàn: if omega > 0.5 and v_fwd < 0.2 and not sees_opponent...
+        if tof_front < 0.99:
+            # Địch đang trước mũi: thưởng mạnh khi lao thẳng vào húc
+            if v_fwd > 0.15:
+                r += 0.045 * v_fwd * (1.0 - tof_front)
+            # Thưởng giữ thẳng mũi CHỈ KHI đang tiến tới (không thưởng đứng im nhìn nhau)
+            if abs_omega < 0.35 and v_fwd > 0.12:
+                r += 0.02 * (1.0 - tof_front)
+            # Phạt lùi vô cớ khi đang thấy địch trước mặt mà không chạm vạch
+            if v_fwd < -0.15 and not front_edge:
+                r -= 0.02
+        elif neg_side < pos_side:
+            # Địch ở phía góc âm -> thưởng xoay theo chiều âm (omega < 0)
+            if omega < -0.10:
+                r += 0.03 * min(1.0, -omega)
+            elif omega > 0.10:
+                r -= 0.015
+        else:
+            # Địch ở phía góc dương -> thưởng xoay theo chiều dương (omega > 0)
+            if omega > 0.10:
+                r += 0.03 * min(1.0, omega)
+            elif omega < -0.10:
+                r -= 0.015
+    else:
+        # Mất dấu mục tiêu -> phạt nhẹ mỗi tick, nhưng thưởng nếu chủ động xoay radar tìm
+        r -= 0.015
+        if abs_omega > 0.25:
+            r += 0.012
 
-    # [FIXED] Tăng hình phạt khi mất dấu để ép AI phải liên tục động não và xoay xe tìm kiếm
-    if not sees_opponent:
-        r -= 0.03
-
-    # Chỉ thưởng bám thẳng khi robot thực sự đang tiến lên (tránh bẫy đứng yên nhìn địch)
-    if tof_front < 1.0 and omega < 0.3 and v_fwd > 0.1:
-        r += 0.04 * (1.0 - tof_front)
+    # Phạt cứng hành vi "đứng im như tượng" giữa sân (Anti-Camping)
+    if abs(v_fwd) < 0.08 and abs_omega < 0.08 and not is_collision:
+        r -= 0.025
 
     # ==========================================
-    # 4. GIAO TRANH, PHÒNG THỦ & ĐẨY LÙI (FULL COMBAT)
+    # 4. GIAO TRANH, ĐẨY LÙI & CHUI GẦM
     # ==========================================
+    self_dot = float(info.get("r1_dot", 0.0))
+    opp_dot_raw = float(info.get("r2_dot", 0.0))
+
     if is_collision:
-        # Bị húc ngang hông (T-Bone) -> Trừ điểm dựa trên chấn động IMU
-        if imu_accel_y > 0.2:
-            r -= min(0.3, 0.2 * imu_accel_y)
-            
+        # Tiến độ đẩy địch ra xa tâm sàn vs bị địch đẩy lùi (m/step)
         r2_dist = info.get("r2_dist")
         r2_dist_prev = info.get("r2_dist_prev")
         if r2_dist is not None and r2_dist_prev is not None:
-            delta_dist_px = r2_dist - r2_dist_prev
-            
-            # Khuyến khích cày ủi thực tế (ở 120Hz mỗi step đẩy địch được ~0.3–1.8px)
-            if delta_dist_px > 0.2:
-                delta_dist_m = delta_dist_px / M_TO_PX
-                r += 5.0 * delta_dist_m
+            delta_opp_m = (r2_dist - r2_dist_prev) / M_TO_PX
+            r += max(-0.12, min(0.30, 12.0 * delta_opp_m))
 
-        self_dot = info.get("r1_dot", 0.0)
-        opp_dot_raw = info.get("r2_dot", 0.0)
+        r1_dist = info.get("r1_dist")
+        r1_dist_prev = info.get("r1_dist_prev")
+        if r1_dist is not None and r1_dist_prev is not None:
+            delta_self_m = (r1_dist - r1_dist_prev) / M_TO_PX
+            if delta_self_m > 0.0:
+                r -= min(0.20, 8.0 * delta_self_m)
 
-        # PHẠT BỊ ĐÂM GÓC YẾU (Ép AI phản xạ lách góc khi FSM lao tới)
-        if opp_dot_raw > 0.3:
+        # Thưởng ép ga đâm trực diện và húc ngang hông đối thủ
+        if self_dot > 0.6 and v_fwd > 0.2:
+            r += 0.025
+        if self_dot > 0.5 and abs(opp_dot_raw) < 0.4:
+            r += 0.03
+
+        # Phạt bị húc hông / sau lưng
+        if opp_dot_raw > 0.4:
             if self_dot < -0.3:
-                r -= 0.10  # Bị đâm sau lưng
-            elif self_dot < 0.3:
-                r -= 0.05  # Bị đâm sườn
+                r -= 0.06
+            elif self_dot < 0.2:
+                r -= 0.035
 
-        # THƯỞNG TẤN CÔNG GÓC YẾU (Sườn & 45 độ)
-        opp_dot = abs(opp_dot_raw)
-        if self_dot > 0.5:
-            if opp_dot < 0.3:
-                r += 0.03  
-            elif 0.3 <= opp_dot < 0.8:
-                r += 0.01
+        if imu_accel_y > 0.35:
+            r -= min(0.10, 0.08 * imu_accel_y)
 
-    # ==========================================
-    # 5. SINH TỒN (EDGE AVOIDANCE)
-    # ==========================================
-    if near_edge:
-        front_edge = (edge_sensors[1] > 0.5) or (edge_sensors[2] > 0.5)
-        rear_edge = (edge_sensors[0] > 0.5) or (edge_sensors[3] > 0.5)
-
-        if (front_edge and v_fwd > 0.0) or (rear_edge and v_fwd < 0.0):
-            r -= 0.15
+        # Hiệu ứng mặt nêm
+        if info.get("r1_lifting", False):
+            r += 0.05
+        if info.get("r1_lifted_front", False):
+            r -= 0.05
 
     # ==========================================
-    # 6. KIỂM SOÁT ĐỘNG CƠ CƠ ĐIỆN TỬ (BẢO VỆ PHẦN CỨNG)
+    # 5. SINH TỒN BIÊN SÀN (EDGE AVOIDANCE)
     # ==========================================
-    # 6.1 Phạt quá nhiệt (Stall Heat Penalty)
-    stall_heat = info.get("r1_stall_heat", 0.0)
-    if stall_heat > 0.85:
-        current_dot = info.get("r1_dot", 0.0)
-        # Tha bổng nếu đang húc đúng góc và sinh công có ích
-        is_doing_useful_work = (current_dot >= 0.5) and is_collision
-        
-        if not is_doing_useful_work:
-            r -= 0.03
+    if front_edge:
+        if v_fwd > 0.05:
+            r -= 0.25 * min(1.0, v_fwd + 0.3)
+        elif v_fwd < -0.10:
+            r += 0.04
 
-    # 6.2 Phạt trượt lốp (Ép AI học throttle control, không đè ga thô bạo)
-    if info.get("r1_slipping", False):
-        r -= 0.01
-
-    # 6.3 Phạt giật cục (Action Smoothing) bảo vệ driver BTS7960
-    action = info.get("r1_action")
-    action_prev = info.get("r1_action_prev")
-    if action is not None and action_prev is not None:
-        delta_throttle = abs(action[0] - action_prev[0])
-        r -= 0.002 * delta_throttle
+    if rear_edge:
+        if v_fwd < -0.05:
+            r -= 0.25 * min(1.0, abs(v_fwd) + 0.3)
+        elif v_fwd > 0.10:
+            r += 0.04
 
     # ==========================================
-    # 7. HIỆU ỨNG MẶT NÊM (PITCH ANGLE)
-    # ==========================================
-    # Khuyến khích chui gầm, phạt khi bị nhấc bổng mũi
-    if info.get("r1_lifted_front", False):
-        r -= 0.2
-    elif info.get("r1_lifted_rear", False):
-        r += 0.05 
-    
-    # ==========================================
-    # 8. CHIẾN THUẬT KIỂM SOÁT KHÔNG GIAN (RING CONTROL)
+    # 6. KIỂM SOÁT KHÔNG GIAN & BẢO VỆ NHIỆT NHẸ
     # ==========================================
     r1_dist = info.get("r1_dist")
     if r1_dist is not None:
         r_inner_px = (ARENA_INNER_DIAMETER_M / 2.0) * M_TO_PX
-        dist_norm = min(1.0, r1_dist / r_inner_px)
-        
-        # [FIXED] Chống "Nằm ườn": Chỉ cấp phát điểm Ring Control khi ĐANG CHỈ MẶT VỀ PHÍA ĐỐI THỦ
-        if sees_opponent:
-            r += 0.005 * (1.0 - dist_norm)
-        
+        dist_norm = min(1.2, r1_dist / max(1.0, r_inner_px))
+        if sees_opponent and dist_norm < 1.0:
+            r += 0.003 * (1.0 - dist_norm)
+        elif dist_norm > 0.90:
+            r -= 0.02
+
+    stall_heat = float(info.get("r1_stall_heat", 0.0))
+    if stall_heat > 0.85 and not (is_collision and self_dot >= 0.5):
+        r -= 0.015
+
     return float(r)

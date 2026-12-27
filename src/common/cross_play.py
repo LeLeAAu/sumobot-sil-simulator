@@ -1,3 +1,5 @@
+import argparse
+import glob
 import os
 import sys
 import io
@@ -133,13 +135,38 @@ ROBOT_2_STATS = {
     ),
 }
 
+def find_latest_ppo_model():
+    """Tự động tìm file checkpoint PPO (.pt) mới nhất (loại trừ optimizer)."""
+    search_patterns = [
+        "models/checkpoints/PPO/model_*.pt",
+        "models/checkpoints/PPO_SelfPlay/ppo_master.pt",
+        "models/checkpoints/PPO_SelfPlay/model_*.pt",
+    ]
+    candidates = []
+    for pat in search_patterns:
+        for path in glob.glob(pat):
+            base = os.path.basename(path).lower()
+            if base.startswith("optimizer"):
+                continue
+            candidates.append(path)
+    if not candidates:
+        return ""
+    # Ưu tiên file được cập nhật mới nhất trên đĩa
+    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return candidates[0]
+
+
 def load_ai_model(path, arch, device):
-    if not os.path.exists(path):
+    if path == "auto" and arch == "ppo":
+        path = find_latest_ppo_model()
+        if path:
+            print(f"[INFO] Tu dong chon model PPO moi nhat: {path}")
+    if not path or not os.path.exists(path):
         print(f"Model not found: {path}")
         return None
 
     try:
-        sd = torch.load(path, map_location=device)
+        sd = torch.load(path, map_location=device, weights_only=True)
 
         if arch == "ppo":
             model = create_ppo_agent(OBS_SIZE, 128).to(device)
@@ -210,19 +237,41 @@ def apply_robot_stats(env, stats1, stats2):
         if "battery_cfg" in stats:
             robot.battery = stats["battery_cfg"]
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="SumoBot SIL Cross-Play Viewer (Inference Only)")
+    parser.add_argument("--p1-type", type=str, default=PLAYER_1_TYPE)
+    parser.add_argument("--p1-arch", type=str, default=PLAYER_1_ARCH)
+    parser.add_argument("--p1-model", type=str, default=MODEL_1_PATH, help="Path to P1 model or 'auto' for latest PPO")
+    parser.add_argument("--p2-type", type=str, default=PLAYER_2_TYPE)
+    parser.add_argument("--p2-arch", type=str, default=PLAYER_2_ARCH)
+    parser.add_argument("--p2-model", type=str, default=MODEL_2_PATH, help="Path to P2 model or 'auto' for latest PPO")
+    parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    parser.add_argument("--equal-hw", action="store_true", help="Use identical ROBOT_1_STATS for both robots")
+    parser.add_argument("--no-mlflow", action="store_true", help="Disable MLflow logging (pure viewer mode)")
+    return parser.parse_args()
+
+
 def main():
-    # 1. Khởi tạo môi trường chuẩn UTC (có random bụi sàn nhẹ) & MLflow
+    args = parse_args()
+    p1_type, p1_arch = args.p1_type, args.p1_arch
+    p2_type, p2_arch = args.p2_type, args.p2_arch
+    p1_model_path = find_latest_ppo_model() if (args.p1_model == "auto" and p1_arch == "ppo") else args.p1_model
+    p2_model_path = find_latest_ppo_model() if (args.p2_model == "auto" and p2_arch == "ppo") else args.p2_model
+    max_steps = args.max_steps
+
+    # 1. Khởi tạo môi trường chuẩn UTC (có random bụi sàn nhẹ) & MLflow (tùy chọn)
     env = SumoEnv(render_mode=True, domain_randomization=True)
-    mlflow_mgr = MLflowManager(experiment_name="Sumo_CrossPlay")
-    
-    run_name = f"{PLAYER_1_ARCH.upper()}_vs_{PLAYER_2_ARCH.upper()}"
-    mlflow_mgr.start_run(run_name=run_name, config={
-        "Player_1": PLAYER_1_ARCH,
-        "Player_2": PLAYER_2_ARCH,
-        "Max_Steps": MAX_STEPS
-    })
-    
-    # 2. Khởi tạo Agent
+    mlflow_mgr = None
+    if not args.no_mlflow:
+        mlflow_mgr = MLflowManager(experiment_name="Sumo_CrossPlay")
+        run_name = f"{p1_arch.upper()}_vs_{p2_arch.upper()}"
+        mlflow_mgr.start_run(run_name=run_name, config={
+            "Player_1": p1_arch,
+            "Player_2": p2_arch,
+            "Max_Steps": max_steps
+        })
+
+    # 2. Khởi tạo Agent (Inference-only, không cập nhật trọng số)
     def init_agent(p_type, p_arch, p_path):
         if p_type == "ai": return load_ai_model(p_path, p_arch, DEVICE)
         if p_type == "fsm": return FSMAgent()
@@ -230,44 +279,57 @@ def main():
         if p_type == "real_dummy": return RealDummyAgent()
         return None
 
-    m1 = init_agent(PLAYER_1_TYPE, PLAYER_1_ARCH, MODEL_1_PATH)
-    m2 = init_agent(PLAYER_2_TYPE, PLAYER_2_ARCH, MODEL_2_PATH)
+    if p1_type == "ai":
+        print(f"[INFO] P1 Model ({p1_arch.upper()}): {p1_model_path}")
+    if p2_type == "ai":
+        print(f"[INFO] P2 Model ({p2_arch.upper()}): {p2_model_path}")
+
+    m1 = init_agent(p1_type, p1_arch, p1_model_path)
+    m2 = init_agent(p2_type, p2_arch, p2_model_path)
+    if p1_type == "ai" and m1 is None:
+        print("[ERROR] Khong nap duoc model P1. Hay kiem tra thu muc models/checkpoints/PPO/.")
+        return
+    if p2_type == "ai" and m2 is None:
+        print("[ERROR] Khong nap duoc model P2. Hay kiem tra thu muc models/checkpoints/PPO/.")
+        return
+
+    stats1 = ROBOT_1_STATS
+    stats2 = ROBOT_1_STATS if args.equal_hw else ROBOT_2_STATS
 
     scores = [0, 0]
     round_count = 0
     global_step = 0
 
-    print(f"\nCROSS-PLAY: {PLAYER_1_ARCH.upper()} vs {PLAYER_2_ARCH.upper()}")
+    print(f"\nCROSS-PLAY (EVAL ONLY): {p1_arch.upper()} vs {p2_arch.upper()} | Equal HW: {args.equal_hw}")
 
     try:
         while True:
             env.reset(randPositions=True)
-            apply_robot_stats(env, ROBOT_1_STATS, ROBOT_2_STATS)
+            apply_robot_stats(env, stats1, stats2)
             raw_state = env._get_all_state_vecs()
             env.last_state_vecs = raw_state
-            
+
             if hasattr(m1, 'reset'): m1.reset()
             if hasattr(m2, 'reset'): m2.reset()
-            
-            # Đồng bộ cấu trúc dữ liệu Gym tiêu chuẩn
+
             if isinstance(raw_state, tuple):
                 raw_state = raw_state[0]
-                
+
             done, step_count = False, 0
             total_r1, total_r2 = 0.0, 0.0
 
-            while not done and step_count < MAX_STEPS:
+            while not done and step_count < max_steps:
                 for event in pygame.event.get():
                     if event.type == pygame.QUIT:
                         pygame.quit()
-                        mlflow_mgr.end_run()
+                        if mlflow_mgr is not None:
+                            mlflow_mgr.end_run()
                         return
 
-                # Tách biệt state cho từng agent (Xử lý theo chuẩn Single-Agent logic)
                 state_r1, state_r2 = raw_state[0], raw_state[1]
 
-                act1 = get_action(PLAYER_1_TYPE, PLAYER_1_ARCH, state_r1, m1)
-                act2 = get_action(PLAYER_2_TYPE, PLAYER_2_ARCH, state_r2, m2)
+                act1 = get_action(p1_type, p1_arch, state_r1, m1)
+                act2 = get_action(p2_type, p2_arch, state_r2, m2)
 
                 next_raw_state, _, env_done, info = env.step(act1, act2)
 
@@ -275,14 +337,13 @@ def main():
                     next_raw_state = next_raw_state[0]
                 next_state_r1, next_state_r2 = next_raw_state[0], next_raw_state[1]
 
-                done = env_done or (step_count + 1 >= MAX_STEPS)
+                done = env_done or (step_count + 1 >= max_steps)
 
                 # Perspective for robot 2 (Lật ngược thông tin winner)
                 info_r2 = info.copy()
                 if info.get("winner") == 1: info_r2["winner"] = 2
                 elif info.get("winner") == 2: info_r2["winner"] = 1
 
-                # Lật ngược các thông số khoảng cách, trượt bánh, quá nhiệt cho góc nhìn của robot 2
                 info_r2["r1_dist"] = info.get("r2_dist")
                 info_r2["r2_dist"] = info.get("r1_dist")
                 info_r2["r1_dist_prev"] = info.get("r2_dist_prev")
@@ -302,61 +363,68 @@ def main():
                 info_r2["r1_dot"] = info.get("r2_dot")
                 info_r2["r2_dot"] = info.get("r1_dot")
 
-                # Tính reward
                 r1_s = get_reward(None, info, done, next_state_r1, info.get("is_collision", False))
                 r2_s = get_reward(None, info_r2, done, next_state_r2, info.get("is_collision", False))
 
                 total_r1 += r1_s
                 total_r2 += r2_s
 
-                # Bắn log lên MLflow (Định kì mỗi 10 steps để tránh nghẽn I/O; phân biệt R1/R2 tránh trùng key)
-                if global_step % 10 == 0:
+                if mlflow_mgr is not None and global_step % 10 == 0:
                     mlflow_mgr.log_metrics(global_step, {
-                        f"Cumulative_Reward_R1_{PLAYER_1_ARCH}": total_r1,
-                        f"Cumulative_Reward_R2_{PLAYER_2_ARCH}": total_r2
+                        f"Cumulative_Reward_R1_{p1_arch}": total_r1,
+                        f"Cumulative_Reward_R2_{p2_arch}": total_r2
                     })
 
                 sys.stdout.write(
-                    f"\rStep: {step_count:4d} | R1 ({PLAYER_1_ARCH}): {total_r1:7.1f} | R2 ({PLAYER_2_ARCH}): {total_r2:7.1f}"
+                    f"\rStep: {step_count:4d} | R1 ({p1_arch}): {total_r1:7.1f} | R2 ({p2_arch}): {total_r2:7.1f}"
                 )
                 sys.stdout.flush()
 
-                # Cập nhật state & step
                 raw_state = next_raw_state
                 step_count += 1
                 global_step += 1
-                
-                name_1 = os.path.basename(MODEL_1_PATH) if MODEL_1_PATH else PLAYER_1_TYPE.upper()
-                name_2 = os.path.basename(MODEL_2_PATH) if MODEL_2_PATH else PLAYER_2_TYPE.upper()
+
+                name_1 = os.path.basename(p1_model_path) if p1_model_path else p1_type.upper()
+                name_2 = os.path.basename(p2_model_path) if p2_model_path else p2_type.upper()
                 env.render(
                     names=[name_1, name_2],
-                    archs=[PLAYER_1_ARCH.upper(), PLAYER_2_ARCH.upper()],
+                    archs=[p1_arch.upper(), p2_arch.upper()],
                     agents=[m1, m2]
                 )
 
             round_count += 1
             winner = info.get("winner", 0)
+            win_reason = info.get("win_reason", "TIMEOUT") if env_done else "TIMEOUT"
             if winner == 1: scores[0] += 1
             elif winner == 2: scores[1] += 1
-            
-            print(f"\n--- Round {round_count} Over. Winner: {winner} | Score: {scores[0]}-{scores[1]} ---")
-            
-            # Log kết quả cuối round lên MLflow
-            mlflow_mgr.log_metrics(round_count, {
-                "Score_R1": scores[0],
-                "Score_R2": scores[1]
-            })
+
+            print(f"\n--- Round {round_count} Over. Winner: {winner} ({win_reason}) | Score: {scores[0]}-{scores[1]} ---")
+
+            if mlflow_mgr is not None:
+                mlflow_mgr.log_metrics(round_count, {
+                    "Score_R1": scores[0],
+                    "Score_R2": scores[1]
+                })
 
             pygame.time.wait(1000)
-            
-            # Khởi tạo lại AI Model nếu cần (tránh memory leak hoặc lỗi state nội tại sau mỗi round)
-            if PLAYER_1_TYPE == "ai": m1 = load_ai_model(MODEL_1_PATH, PLAYER_1_ARCH, DEVICE)
-            if PLAYER_2_TYPE == "ai": m2 = load_ai_model(MODEL_2_PATH, PLAYER_2_ARCH, DEVICE)
+
+            # Tự động kiểm tra lại file model mới nhất sau mỗi ván (chỉ đọc, không train)
+            if args.p1_model == "auto" and p1_arch == "ppo":
+                latest = find_latest_ppo_model()
+                if latest:
+                    p1_model_path = latest
+            if args.p2_model == "auto" and p2_arch == "ppo":
+                latest = find_latest_ppo_model()
+                if latest:
+                    p2_model_path = latest
+            if p1_type == "ai": m1 = load_ai_model(p1_model_path, p1_arch, DEVICE)
+            if p2_type == "ai": m2 = load_ai_model(p2_model_path, p2_arch, DEVICE)
 
     except KeyboardInterrupt:
         print("\nUser interrupted. Exiting gracefully.")
     finally:
-        mlflow_mgr.end_run()
+        if mlflow_mgr is not None:
+            mlflow_mgr.end_run()
 
 if __name__ == "__main__":
     main()

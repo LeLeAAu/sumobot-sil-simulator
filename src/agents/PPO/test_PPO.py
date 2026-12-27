@@ -13,9 +13,9 @@ from src.env.config import OBS_SIZE
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 PLAYER_1_TYPE = "ai"
-MODEL_1_PATH = "models/checkpoints/PPO/model_final_interrupt.pt"
+MODEL_1_PATH = "models/checkpoints/PPO/model_best.pt"
 PLAYER_2_TYPE = "ai"
-MODEL_2_PATH = "models/checkpoints/PPO/model_final_interrupt.pt"
+MODEL_2_PATH = "models/checkpoints/PPO/model_best.pt"
 
 MAX_STEPS = 1000
 

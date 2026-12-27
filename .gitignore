@@ -148,6 +148,27 @@ cython_debug/
 
 # MLflow
 mlruns/
+mlartifacts/
 mlflow.db
 mlflow.db-journal
+mlflow.db-shm
+mlflow.db-wal
 query_targets.json
+
+# Analysis & Simulation Outputs
+results/
+
+# Training Temporary Checkpoints & Optimizer States
+# (Giữ lại model_best.pt, model_stage*_master.pt, ppo_master.pt và models/favourite/ nếu muốn commit)
+models/checkpoints/**/*.tmp
+models/checkpoints/**/optimizer_*.pt
+models/checkpoints/**/model_temp.pt
+models/checkpoints/**/model_final_interrupt.pt
+models/checkpoints/**/model_ep*.pt
+models/checkpoints/**/curriculum_state.json
+models/checkpoints/**/history/
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

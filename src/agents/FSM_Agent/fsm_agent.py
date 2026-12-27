@@ -225,6 +225,7 @@ class FSMAgent:
         self.estimated_vx         = 0.0
         self.pitch_up_start       = 0.0
         self.pitch_down_start     = 0.0
+        self.roll_start           = 0.0
         self.safe_timer_start     = -999.0
         self.ema_horizontal_accel = 0.0
         self.side_danger_start    = 0.0
@@ -550,8 +551,18 @@ class FSMAgent:
         else:
             self.pitch_down_start = 0.0
 
-        rollChange = abs(data.roll) > self.PITCH_TH
+        raw_rollChange = abs(data.roll) > self.PITCH_TH
+        rollChange = False
+        if raw_rollChange:
+            if self.roll_start == 0.0:
+                self.roll_start = now
+            if (now - self.roll_start) >= 80.0:
+                rollChange = True
+        else:
+            self.roll_start = 0.0
+
         isTipping = pitchUp or pitchDown or rollChange
+        extremeTilt = (abs(data.pitch) > 35.0) or (abs(data.roll) > 35.0)
 
         ignore_front = raw_pitchUp
         ignore_rear  = raw_pitchDown
@@ -577,8 +588,9 @@ class FSMAgent:
         enemy_at_rear = (data.dist[3] < self.WARN_DIST) or (data.dist[4] < self.WARN_DIST)
         data.liftedFront = pitchUp and (data.dist[0] < self.WARN_DIST) and (not data.liftDetected)
         data.liftedRear  = pitchDown and enemy_at_rear
-        data.fallOut     = (not data.liftDetected) and isTipping
-        data.beingLifted = data.liftedFront
+        data.beingLifted = data.liftedFront or data.liftedRear
+        # Chỉ bật fallOut (LAST_STAND) khi nghiêng cực đoan (>35°) HOẶC nghiêng mà không phải bị địch hớt gầm
+        data.fallOut     = (not data.liftDetected) and (extremeTilt or (isTipping and not data.beingLifted))
 
         # 6. Thuật toán nhận diện va chạm (EMA 0.15 / 0.85 như SensorTask.cpp)
         horizontal_accel = math.hypot(data.accelX, data.accelY)
@@ -647,10 +659,10 @@ class FSMAgent:
 
         # ƯU TIÊN 3: Gặp vạch trắng (Edge)
         elif data.edgeDetect and not self.should_ignore_edge:
-            # Ngoại lệ Anchor Brake: đang STRIKE, chạm vạch đuôi (BL/BR), mũi sạch (FL/FR), địch chính diện trong STRIKE_DIST
+            # Ngoại lệ Anchor Brake: đang STRIKE, mũi sạch (FL/FR), địch chính diện trong STRIKE_DIST
+            # (Bao gồm cả cửa sổ 20ms hold sau khi đuôi vừa trượt qua mép vạch trắng để không đá robot ra khỏi Anchor Brake)
             is_pushed_to_edge = (
                 self.current_state == RobotState.ATK_STRIKE and
-                (data.line[2] <= self.TCRT_EDGE_TH or data.line[3] <= self.TCRT_EDGE_TH) and
                 (data.line[0] > self.TCRT_EDGE_TH and data.line[1] > self.TCRT_EDGE_TH) and
                 (not data.isTargetLost and -10.0 <= data.enemy_angle <= 10.0) and
                 (data.dist[0] < self.STRIKE_DIST)
@@ -872,6 +884,8 @@ class FSMAgent:
 
         if self.state_just_entered:
             self.edge_clear_time = 0.0
+            self.edge_last_esc_l = 0
+            self.edge_last_esc_r = 0
 
         ignore_front = data.pitch > self.PITCH_TH
         ignore_rear  = data.pitch < -self.PITCH_TH
@@ -905,7 +919,15 @@ class FSMAgent:
                 elif edge_FR:             esc_l, esc_r = -self.PWM_MAX, -self.PWM_HIGH
                 elif edge_BL:             esc_l, esc_r =  self.PWM_HIGH,  self.PWM_MAX
                 elif edge_BR:             esc_l, esc_r =  self.PWM_MAX,  self.PWM_HIGH
-                else:                     esc_l, esc_r = -self.PWM_MAX, -self.PWM_MAX
+                else:
+                    # Đang trong 20ms hold (edgeDetect=True nhưng 4 mắt đều False):
+                    # Giữ hướng né hợp lệ trước đó; tuyệt đối không fallback lùi full ga ra vực!
+                    if self.edge_last_esc_l != 0 or self.edge_last_esc_r != 0:
+                        esc_l, esc_r = self.edge_last_esc_l, self.edge_last_esc_r
+                    elif data.dist[0] < self.WARN_DIST:
+                        esc_l, esc_r = self.PWM_MAX, self.PWM_MAX
+                    else:
+                        esc_l, esc_r = 0, 0
 
             self.edge_last_esc_l = esc_l
             self.edge_last_esc_r = esc_r
@@ -916,8 +938,9 @@ class FSMAgent:
             time_since_clear = self.current_time - self.edge_clear_time
 
             if data.dist[0] < self.WARN_DIST:
+                # Chủ động tiến ngay cả khi _enter_state bị MIN_STT_TIME (50ms) trì hoãn
                 self._enter_state(RobotState.ATK_STRIKE)
-                return None
+                return [self.PWM_MAX, self.PWM_MAX]
 
             if time_since_clear < 200.0:
                 if self.edge_last_esc_l < self.edge_last_esc_r:

@@ -83,10 +83,11 @@ class MotorConfig:
                                          # 0.5  = helical gear (cản vừa)
                                          # 1.0  = tương đương worm-gear (tự khóa)
 
-    # --- Stall Thermal (Nhiệt tích lũy khi motor bị kẹt) ---
-    stall_heat_rate: float = 0.006       # Tốc độ tích nhiệt mỗi physics tick
-    cool_rate: float = 0.002             # Tốc độ tản nhiệt mỗi physics tick
-    thermal_derating_start: float = 0.65 # Bắt đầu giảm công suất khi heat >= 65%
+    # --- Stall / Overload Thermal (Nhiệt tích lũy theo I²R khi kẹt tải / đẩy lì) ---
+    stall_heat_rate: float = 0.0024      # Tốc độ tích nhiệt ở dòng stall đầy (quá tải rõ rệt sau ~3-5s đẩy lì @240Hz)
+    cool_rate: float = 0.00055           # Tốc độ tản nhiệt tự nhiên (~7.5s từ 100% về 0%)
+    thermal_derating_start: float = 0.60 # Bắt đầu giảm công suất khi heat >= 60%
+    winding_temp_resistance_gain: float = 0.35  # Điện trở dây đồng tăng tối đa +35% khi nóng đỏ
 
     # --- Phát hiện Stall ---
     stall_throttle_threshold: float = 0.15
@@ -138,8 +139,13 @@ class DriverConfig:
     undervoltage_lockout_v: float = 6.0   # Cắt output nếu V_supply thấp hơn (V)
     overvoltage_lockout_v: float = 27.0   # Cắt output nếu V_supply vượt quá (V)
     peak_current_a: float = 43.0          # Giới hạn dòng đỉnh của driver (A)
+    continuous_current_a: float = 25.0    # Dòng liên tục không quá nhiệt (BTS7960 ≈ 25A; L298N/TB6612 ≈ 2-3A)
     bridge_resistance_ohm: float = 0.016  # Nội trở H-bridge trên đường dẫn (Ω)
     pwm_resolution: int = 255             # Độ phân giải PWM (8-bit → 255)
+    driver_heat_rate: float = 0.0014      # Tốc độ tích nhiệt driver khi vượt continuous_current_a
+    driver_cool_rate: float = 0.0005      # Tốc độ nguội của tản nhiệt driver
+    driver_derating_start: float = 0.65   # Ngưỡng bắt đầu thermal foldback của driver
+    driver_derating_min: float = 0.30     # Công suất tối thiểu khi driver quá nhiệt
 
 
 # ============================================================
@@ -261,6 +267,7 @@ GRAVITY               = (GRAVITY_MPS2 * M_TO_PX) * (DT_S**2)
 STATIC_FRICTION_COEFF = 1.25   # Sàn gỗ/MDF sơn đen không từ tính (lốp cao su 33A thực tế ~1.0–1.35)
 WHITE_LINE_FRICTION_MULT = 0.85 # Viền sơn trắng bóng hơi trơn hơn nền đen nhám
 CONTACT_FRICTION_COEFF = 0.5   # Hệ số ma sát tiếp xúc giữa 2 robot khi va chạm
+WORM_BREAKAWAY_SPEED_MPS = 0.35 # Vận tốc đâm tương đối (m/s) để phá khóa ma sát tĩnh của xe phanh worm-gear
 MAX_TORQUE_ACCEL      = ACCELERATION * 2.0
 MOTOR_DEADBAND        = 2.0 / 12.0  # Điện áp khởi động 2V trên nguồn định mức 12V (2/12 ≈ 0.167)
 
