@@ -6,15 +6,16 @@ import torch
 
 from src.agents.PPO.agent import create_agent
 from src.agents.PPO.rewards import get_reward
+from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
 from src.env.sumo_env import SumoEnv
 from src.env.config import OBS_SIZE
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 PLAYER_1_TYPE = "ai"
-MODEL_1_PATH = "models/favourite/PPO/model_v59.pt"
+MODEL_1_PATH = "models/checkpoints/PPO/model_final_interrupt.pt"
 PLAYER_2_TYPE = "ai"
-MODEL_2_PATH = "models/favourite/PPO/model_v59.pt"
+MODEL_2_PATH = "models/checkpoints/PPO/model_final_interrupt.pt"
 
 MAX_STEPS = 1000
 
@@ -72,9 +73,10 @@ def main():
     print("=== BẮT ĐẦU INFERENCE VIEWER ===")
 
     while True:
-        state = env.reset(randPositions=True)
-        if isinstance(state, tuple):
-            state = state[0]
+        env.reset(randPositions=True)
+        apply_robot_stats(env, ROBOT_1_STATS, ROBOT_2_STATS)
+        state = env._get_all_state_vecs()
+        env.last_state_vecs = state
 
         done, step_count = False, 0
         total_r1, total_r2 = 0.0, 0.0

@@ -82,6 +82,7 @@ class SumoRobot:
         self.v = 0.0
         self.v_side = 0.0
         self.omega = 0.0
+        self.measured_omega = 0.0
         self.last_v_target = 0.0
         self.last_omega_target = 0.0
         self.last_v = 0.0
@@ -116,7 +117,7 @@ class SumoRobot:
         
         # --- Trễ vi điều khiển (Control Latency) ---
         self.latency_ticks = 1  # Trễ tick mô phỏng
-        self.action_queue = deque([(0.0, 0.0) for _ in range(self.latency_ticks)], maxlen=self.latency_ticks)
+        self.action_queue = deque([(0.0, 0.0) for _ in range(self.latency_ticks)])
         
         # --- Động học trượt (Slip Dynamics) ---
         self.is_slipping_L = False
@@ -285,6 +286,16 @@ class SumoRobot:
     # Public interface
     # ------------------------------------------------------------------
 
+    def update_imu(self):
+        """
+        Cập nhật cảm biến IMU sau khi cả động lực học và va chạm của tick hiện tại đã hoàn tất.
+        """
+        self.accel_x = self.v - self.last_v
+        self.accel_y = self.v_side - self.last_v_side
+
+        self.pitch = max(-90.0, min(90.0, (self.pitch + self.accel_x * 0.1) * 0.88))
+        self.roll  = max(-90.0, min(90.0, self.roll * 0.88))
+
     def compute_dynamics(self, v_target_raw, omega_target_raw,
                          v_supply: float = None):
         """
@@ -296,19 +307,7 @@ class SumoRobot:
             omega_target_raw: Throttle xoay     ∈ [-1, 1]
             v_supply:         Điện áp nguồn (V). None = lấy từ battery config.
         """
-        # ============================================================
-        # IMU UPDATE (Based on actual change in velocity during the previous step)
-        # ============================================================
-        # self.v và self.v_side hiện tại là vận tốc thực tế (sau va chạm) của frame trước.
-        # self.last_v và self.last_v_side là vận tốc bắt đầu của frame trước.
-        self.accel_x = self.v - self.last_v
-        self.accel_y = self.v_side - self.last_v_side
-
-        self.pitch += self.accel_x * 0.1
-        self.pitch *= 0.5
-        self.roll  *= 0.5
-
-        # Lưu lại vận tốc bắt đầu của frame hiện tại
+        # Lưu lại vận tốc bắt đầu của frame hiện tại (dùng cho update_imu cuối tick)
         self.last_v      = self.v
         self.last_v_side = self.v_side
 
@@ -316,11 +315,21 @@ class SumoRobot:
         self.last_omega_target = omega_target_raw
 
         # ============================================================
-        # 0. TANK STEERING MIX → 2 kênh duty cycle độc lập
+        # 0. ĐIỆN ÁP NGUỒN (từ battery, có voltage sag)
         # ============================================================
-        # Bỏ action mới vào hàng đợi, lấy action từ vài tick trước ra thực thi
-        self.action_queue.append((v_target_raw, omega_target_raw))
-        delayed_v, delayed_omega = self.action_queue.popleft()
+        if v_supply is None:
+            # Ước tính tổng dòng (dùng motor_current từ tick trước để tránh circular)
+            v_supply = self.battery.compute_voltage_under_load(self.motor_current_a)
+
+        # ============================================================
+        # 1. TANK STEERING MIX → 2 kênh duty cycle độc lập
+        # ============================================================
+        # Lấy action từ latency_ticks trước ra thực thi, rồi đưa action mới vào cuối hàng đợi
+        if self.latency_ticks > 0 and len(self.action_queue) > 0:
+            delayed_v, delayed_omega = self.action_queue.popleft()
+            self.action_queue.append((v_target_raw, omega_target_raw))
+        else:
+            delayed_v, delayed_omega = v_target_raw, omega_target_raw
 
         # Áp dụng tank steering từ lệnh đã bị delay
         l_raw = delayed_v + delayed_omega
@@ -330,9 +339,10 @@ class SumoRobot:
         l_raw = max(-1.0, min(1.0, l_raw))
         r_raw = max(-1.0, min(1.0, r_raw))
 
-        # Deadband
-        if abs(l_raw) < MOTOR_DEADBAND: l_raw = 0.0
-        if abs(r_raw) < MOTOR_DEADBAND: r_raw = 0.0
+        # Deadband theo starting_voltage_v thực tế và điện áp nguồn hiện tại
+        deadband = (self.motor_cfg.starting_voltage_v / v_supply) if v_supply > 1e-3 else 1.0
+        if abs(l_raw) < deadband: l_raw = 0.0
+        if abs(r_raw) < deadband: r_raw = 0.0
 
         # Cập nhật RPM từ lệnh điều khiển của code (Setpoints)
         # l_raw điều khiển bánh Phải, r_raw điều khiển bánh Trái
@@ -356,13 +366,6 @@ class SumoRobot:
 
         throttle_abs = abs(v_eff_norm)
 
-        # ============================================================
-        # 1. ĐIỆN ÁP NGUỒN (từ battery, có voltage sag)
-        # ============================================================
-        if v_supply is None:
-            # Ước tính tổng dòng (dùng motor_current từ tick trước để tránh circular)
-            v_supply = self.battery.compute_voltage_under_load(self.motor_current_a)
-
         # Duty cycle trung bình cho telemetry
         avg_duty_norm  = (l_duty_norm + r_duty_norm) / 2.0
         self.duty_cycle = avg_duty_norm
@@ -382,22 +385,20 @@ class SumoRobot:
             # Giải mạch RL lấy dòng i_new (có dấu)
             i_new, v_eff_abs, cutoff = self._update_motor_current(i_old, duty_sign, duty_norm, v_supply, rpm)
             
-            # Worm-gear tự hãm khi không cấp điện
-            if self.motor_cfg.worm_gear and duty_norm < 1e-3:
+            # Phanh thụ động khi không cấp điện hoặc driver cắt (worm-gear tự khóa / gear backdrive friction)
+            if duty_norm < 1e-3 or cutoff:
                 i_new = 0.0
-                f_max = STATIC_FRICTION_COEFF * (self.mass / 2.0) * GRAVITY_MPS2
-                f_stop = abs(v_ms) * (self.mass / 2.0) * PHYSICS_HZ
-                f_brake = min(f_max, f_stop)
-                return -math.copysign(f_brake, v_wheel_px), i_new, v_eff_abs, False
-
-            if cutoff:
                 if self.motor_cfg.worm_gear:
-                    f_max = STATIC_FRICTION_COEFF * (self.mass / 2.0) * GRAVITY_MPS2
+                    brake_factor = 1.0
+                else:
+                    brake_factor = max(0.0, min(1.0, self.motor_cfg.gear_backdrive_friction))
+
+                if brake_factor > 0.0 and abs(v_wheel_px) > 1e-9:
+                    f_max = STATIC_FRICTION_COEFF * self.grip_multiplier * (self.mass / 2.0) * GRAVITY_MPS2 * brake_factor
                     f_stop = abs(v_ms) * (self.mass / 2.0) * PHYSICS_HZ
                     f_brake = min(f_max, f_stop)
-                    return -math.copysign(f_brake, v_wheel_px), i_new, v_eff_abs, True
-                else:
-                    return 0.0, i_new, v_eff_abs, True
+                    return -math.copysign(f_brake, v_wheel_px), i_new, v_eff_abs, cutoff
+                return 0.0, i_new, v_eff_abs, cutoff
 
             # Tính Torque từ dòng điện: T = Kt * (I - I_0)
             i_abs = abs(i_new)
@@ -446,8 +447,9 @@ class SumoRobot:
         if is_shocked:
             self.was_impacted = False
 
-        # Xử lý trượt bánh trái
-        if is_shocked or abs(F_L) > max_f_static:
+        # Xử lý trượt bánh trái (khi shock, ngưỡng bám hạ từ static xuống kinetic, không khuếch đại lực 0)
+        slip_limit = max_f_kinetic if is_shocked else max_f_static
+        if abs(F_L) > slip_limit:
             F_L = math.copysign(max_f_kinetic, F_L)
             self.is_slipping_L = True
             
@@ -461,7 +463,7 @@ class SumoRobot:
             self.is_slipping_L = False
 
         # Xử lý trượt bánh phải
-        if is_shocked or abs(F_R) > max_f_static:
+        if abs(F_R) > slip_limit:
             F_R = math.copysign(max_f_kinetic, F_R)
             self.is_slipping_R = True
             

@@ -49,17 +49,17 @@ class SumoEnv:
         self.r1_driver_cfg  = r1_driver_cfg  if r1_driver_cfg  is not None else DEFAULT_DRIVER_CONFIG
         self.r2_driver_cfg  = r2_driver_cfg  if r2_driver_cfg  is not None else DEFAULT_DRIVER_CONFIG
         # Battery: mỗi robot có battery riêng. Có thể truyền cùng object nếu muốn share.
-        self.r1_battery_cfg = r1_battery_cfg if r1_battery_cfg is not None else DEFAULT_BATTERY_CONFIG
-        self.r2_battery_cfg = r2_battery_cfg if r2_battery_cfg is not None else DEFAULT_BATTERY_CONFIG
+        self.r1_battery_cfg = r1_battery_cfg if r1_battery_cfg is not None else BatteryConfig()
+        self.r2_battery_cfg = r2_battery_cfg if r2_battery_cfg is not None else BatteryConfig()
         self.ARENA_RADIUS = ARENA_RADIUS
         self.center_x, self.center_y = WIDTH // 2, HEIGHT // 2
-        pygame.display.set_caption("Robot-Sumo-RL: Cross Play")
 
         self.screen = None
         self.renderer = None
 
         self.has_collision_occurred = False
         self.scenario_index = 0
+        self.last_state_vecs = None
 
         if self.render_mode:
             if "SDL_VIDEODRIVER" not in os.environ and os.name == "posix":
@@ -67,6 +67,7 @@ class SumoEnv:
 
             pygame.display.init()
             pygame.font.init()
+            pygame.display.set_caption("Robot-Sumo-RL: Cross Play")
 
             self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
 
@@ -122,7 +123,8 @@ class SumoEnv:
         self.r1_dot = 0.0
         self.r2_dot = 0.0
 
-        return self._get_all_state_vecs()
+        self.last_state_vecs = self._get_all_state_vecs()
+        return self.last_state_vecs
 
     def step(self, action1, action2):
         self.steps += 1
@@ -134,10 +136,16 @@ class SumoEnv:
         self.r1_dot = 0.0
         self.r2_dot = 0.0
 
+        # Reset impact cờ TRƯỚC vòng lặp substep để không xóa mất va chạm ở substep đầu
+        for r in self.robots:
+            r.impact_detected = False
+        angle_start = [r.angle for r in self.robots]
+        peak_ax = [0.0, 0.0]
+        peak_ay = [0.0, 0.0]
+
         is_collision = False
         for _ in range(STEPS_PER_AI):
             for r, action in zip(self.robots, [action1, action2]):
-                r.impact_detected = False
                 # Tính voltage sag: battery cấp cho 2 motor → dòng tổng = I_motor
                 total_i = r.motor_current_a
                 v_supply = r.battery.compute_voltage_under_load(total_i)
@@ -149,7 +157,22 @@ class SumoEnv:
                 is_collision = True
                 self.has_collision_occurred = True
 
+            # Cập nhật IMU sau khi cả dynamics và collision của tick này đã xong
+            for i, r in enumerate(self.robots):
+                r.update_imu()
+                if abs(r.accel_x) > abs(peak_ax[i]):
+                    peak_ax[i] = r.accel_x
+                if abs(r.accel_y) > abs(peak_ay[i]):
+                    peak_ay[i] = r.accel_y
+
+        # Giữ lại xung gia tốc lớn nhất trong bước AI và đo vận tốc góc thực tế từ biến thiên góc
+        for i, r in enumerate(self.robots):
+            r.accel_x = peak_ax[i]
+            r.accel_y = peak_ay[i]
+            r.measured_omega = math.radians(r.angle - angle_start[i]) / STEPS_PER_AI
+
         state_vecs, rewards, done, info = self._calculate_env_logic()
+        self.last_state_vecs = state_vecs
 
         info["is_collision"] = is_collision
         info["has_collision"] = self.has_collision_occurred
@@ -235,15 +258,21 @@ class SumoEnv:
                 # Trừ khi một xe chủ động PHANH/LÙI (throttle < 0.0) làm mũi xe chúi sát đất, 
                 # trong khi xe kia vẫn ngoan cố lao tới (throttle > 0.5)
                 
-                # R2 hớt R1 (R2 đang phanh/lùi chúi mũi, R1 lao tới)
+                # R2 hớt R1 (R2 đang phanh/lùi chúi mũi, R1 lao tới hoặc bị đâm từ sau)
                 if throttle2 < 0.0 and throttle1 > 0.5 and dot2_raw > 0.8:
                     eff_m1 *= 0.15 
-                    self.robot1.pitch += 10.0 # R1 bị bổng mũi
+                    if dot1_raw < -0.3:
+                        self.robot1.pitch -= 10.0 # R1 bị bổng đuôi
+                    else:
+                        self.robot1.pitch += 10.0 # R1 bị bổng mũi
                     
-                # R1 hớt R2 (R1 đang phanh/lùi chúi mũi, R2 lao tới)
+                # R1 hớt R2 (R1 đang phanh/lùi chúi mũi, R2 lao tới hoặc bị đâm từ sau)
                 elif throttle1 < 0.0 and throttle2 > 0.5 and dot1_raw > 0.8:
                     eff_m2 *= 0.15 
-                    self.robot2.pitch += 10.0 # R2 bị bổng mũi
+                    if dot2_raw < -0.3:
+                        self.robot2.pitch -= 10.0 # R2 bị bổng đuôi
+                    else:
+                        self.robot2.pitch += 10.0 # R2 bị bổng mũi
             total_eff = eff_m1 + eff_m2
 
             # --- DYNAMICS (ANGULAR IMPULSE) ---
@@ -307,14 +336,14 @@ class SumoEnv:
                 total_impulse1 = -impulse_vec - impulse_vec_t
                 total_impulse2 = impulse_vec + impulse_vec_t
 
-                if impulse_mag > 2.0: # Impact threshold
+                if impulse_mag > 0.35: # Impact threshold (~4G+ trên robot ~1.3kg ở 240Hz)
                     self.robot1.impact_detected = True
                     self.robot2.impact_detected = True
                     self.robot1.was_impacted = True
                     self.robot2.was_impacted = True
                     # If hit sideways (dot is small), bump the roll
-                    if dot1_raw < 0.5: self.robot1.roll += impulse_mag * 1.5
-                    if dot2_raw < 0.5: self.robot2.roll += impulse_mag * 1.5
+                    if dot1_raw < 0.5: self.robot1.roll += impulse_mag * 5.0
+                    if dot2_raw < 0.5: self.robot2.roll += impulse_mag * 5.0
 
                 # Áp dụng xung lực tuyến tính
                 self.robot1.apply_impulse(total_impulse1, eff_m1)
@@ -467,7 +496,7 @@ class SumoEnv:
 
     def _get_state_vec(self, viewer, target):
         v_fwd = viewer.v
-        omega = viewer.omega
+        omega = viewer.measured_omega
         global_angle_rad = math.radians(viewer.angle % 360)
 
         # 1. Multi-Sensor Raycasting
@@ -556,6 +585,7 @@ class SumoEnv:
         r1_dist = math.hypot(self.robot1.x, self.robot1.y)
         r2_dist = math.hypot(self.robot2.x, self.robot2.y)
 
+        out_flags = [False, False]
         for idx, r in enumerate(self.robots):
             rad = math.radians(r.angle)
             # Tính tọa độ bánh bên trái và bánh bên phải (nằm ở 2 bên hông theo chiều vuông góc hướng tiến)
@@ -571,9 +601,17 @@ class SumoEnv:
             
             # Thua cuộc khi: CẢ HAI bánh xe đều vượt quá biên trắng OR 2/3 thân xe lọt ra ngoài biên trắng
             if (dist_L > self.ARENA_RADIUS and dist_R > self.ARENA_RADIUS) or (dist_center > self.ARENA_RADIUS + r.width / 6.0):
-                self.done = True
-                winner = 2 if idx == 0 else 1
-                break
+                out_flags[idx] = True
+
+        if out_flags[0] and out_flags[1]:
+            self.done = True
+            winner = 0  # Cả hai rơi cùng lúc -> Hòa
+        elif out_flags[0]:
+            self.done = True
+            winner = 2
+        elif out_flags[1]:
+            self.done = True
+            winner = 1
 
         # Check Robot 1 pitch
         if self.robot1.pitch > 15.0:
@@ -629,7 +667,7 @@ class SumoEnv:
             return
         self.clock.tick(RENDER_FPS)
         self.renderer.draw_arena(self.ARENA_RADIUS)
-        state_vecs = self._get_all_state_vecs()
+        state_vecs = self.last_state_vecs if self.last_state_vecs is not None else self._get_all_state_vecs()
         if self.render_vectors:
             self.renderer.draw_observations_visual(self.robots, state_vecs)
         self.renderer.draw_robot(self.robot1, ROBOT_COLOR_1, 0)

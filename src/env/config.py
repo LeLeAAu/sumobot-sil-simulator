@@ -12,7 +12,7 @@ M_TO_PX = 387
 # Arena
 ARENA_INNER_DIAMETER_M = 0.95
 ARENA_EDGE_WIDTH_M = 0.025
-ARENA_DIAMETER_M = ARENA_INNER_DIAMETER_M + (2 * ARENA_EDGE_WIDTH_M)  # 1.05m
+ARENA_DIAMETER_M = ARENA_INNER_DIAMETER_M + (2 * ARENA_EDGE_WIDTH_M)  # 1.00m
 ARENA_RADIUS = int((ARENA_DIAMETER_M / 2) * M_TO_PX)
 BACKGROUND_COLOR = (120, 120, 120)
 ARENA_COLOR = (20, 20, 20)
@@ -244,7 +244,8 @@ MAX_TORQUE_ACCEL      = ACCELERATION * 2.0
 MOTOR_DEADBAND        = 2.0 / 12.0  # Điện áp khởi động 2V trên nguồn định mức 12V (2/12 ≈ 0.167)
 
 # IMU Simulation Constants
-MAX_ACCEL_OBS = 50.0
+# 10G in px/tick^2 so obs accel * 10.0 directly represents acceleration in G
+MAX_ACCEL_OBS = 10.0 * GRAVITY
 MAX_PITCH     = 90.0
 
 # Sensors

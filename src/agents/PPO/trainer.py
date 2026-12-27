@@ -1,5 +1,6 @@
 import os
 import random
+import shutil
 import sys
 import io
 from collections import deque
@@ -27,7 +28,7 @@ from src.agents.FSM_Agent.fsm_agent import FSMAgent
 from src.agents.real_dummy_agent import RealDummyAgent
 
 # Import MLflow Manager đã được nâng cấp
-from mlflow_utils import MLflowManager
+from src.common.mlflow_utils import MLflowManager
 from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
 
 cfg = {
@@ -35,7 +36,7 @@ cfg = {
     "gamma": 0.999,
     "ppo_epochs": 10,
     "eps_clip": 0.2,
-    "entropy_coef": 0.5,
+    "entropy_coef": 0.01,
     "update_every_steps": 2048,
     "max_steps": 1000,
     "episodes": 100000,
@@ -125,8 +126,10 @@ def train():
 
     try:
         for ep in range(1, cfg["episodes"] + 1):
-            state_vecs = env.reset(randPositions=True)
+            env.reset(randPositions=True)
             apply_robot_stats(env, ROBOT_1_STATS, ROBOT_2_STATS)
+            state_vecs = env._get_all_state_vecs()
+            env.last_state_vecs = state_vecs
             if hasattr(opp_agent, 'reset'):
                 opp_agent.reset()
 
@@ -165,11 +168,13 @@ def train():
                 next_state_vecs, _, env_done, info = env.step(act_np, o_act_np)
 
                 ep_steps += 1
-                if ep_steps >= cfg["max_steps"]:
+                if env_done:
+                    done = True
+                elif ep_steps >= cfg["max_steps"]:
                     done = True
                     info["winner"] = 0  # Hết giờ -> Hòa
                 else:
-                    done = env_done
+                    done = False
 
                 # Chấm điểm (Reward) cho Robot 1
                 rew = get_reward(None, info, done, next_state_vecs[0], info.get("is_collision", False))
@@ -225,10 +230,10 @@ def train():
             # Giao việc đánh giá kỷ lục cho MLflowManager (Dùng avg_rew_100 để loại bỏ yếu tố may mắn của 1 episode đơn lẻ)
             mlflow_mgr.log_model_if_best(ep, avg_rew_100, temp_model_path)
             
-            # Lưu checkpoint định kỳ mỗi 500 tập
+            # Lưu checkpoint định kỳ mỗi 500 tập (copy an toàn để tránh FileExistsError trên Windows)
             if ep % 500 == 0:
                 ckpt_path = os.path.join(cfg["model_dir"], f"model_ep{ep}.pt")
-                os.rename(temp_model_path, ckpt_path)
+                shutil.copy2(temp_model_path, ckpt_path)
                 print(f"[INFO] Da luu checkpoint dinh ky: {ckpt_path}")
 
             # --- CẬP NHẬT MẠNG NƠ-RON (BACKPROPAGATION) ---

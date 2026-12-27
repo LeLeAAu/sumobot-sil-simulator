@@ -27,7 +27,7 @@ from src.env.sumo_env import SumoEnv
 from src.env.config import OBS_SIZE
 
 # Import MLflow Manager
-from mlflow_utils import MLflowManager
+from src.common.mlflow_utils import MLflowManager
 from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
 
 cfg = {
@@ -128,8 +128,10 @@ def train():
             # Load trọng số cho đối thủ
             opp_model.load_state_dict(torch.load(opp_path, map_location=device))
             
-            state_vecs = env.reset(randPositions=True)
+            env.reset(randPositions=True)
             apply_robot_stats(env, ROBOT_1_STATS, ROBOT_2_STATS)
+            state_vecs = env._get_all_state_vecs()
+            env.last_state_vecs = state_vecs
             done, ep_rew, ep_steps = False, 0, 0
             ep_data = {"s": [], "a": [], "lp": [], "v": [], "r": [], "m": []}
 
@@ -162,11 +164,13 @@ def train():
                 next_state_vecs, _, env_done, info = env.step(act_np, opp_act_np)
 
                 ep_steps += 1
-                if ep_steps >= cfg["max_steps"]:
+                if env_done:
+                    done = True
+                elif ep_steps >= cfg["max_steps"]:
                     done = True
                     info["winner"] = 0  # Hết giờ -> Hòa
                 else:
-                    done = env_done
+                    done = False
 
                 # Chấm điểm (Reward) cho Robot 1
                 rew = get_reward(None, info, done, next_state_vecs[0], info.get("is_collision", False))
@@ -198,12 +202,13 @@ def train():
 
             # --- GHI NHẬN KẾT QUẢ & CẬP NHẬT MLFLOW ---
             winner = info.get("winner", 0)
-            # Chỉ ghi phong độ vào win_history khi đánh với MASTER thực thụ để đánh giá đúng thực lực
+            # Chỉ ghi phong độ vào win_history khi đánh với MASTER thực thụ (1.0=Thắng, 0.5=Hòa, 0.0=Thua)
             if is_fighting_master:
-                win_history.append(1.0 if winner == 1 else 0.0)
+                score_val = 1.0 if winner == 1 else (0.0 if winner == 2 else 0.5)
+                win_history.append(score_val)
             reward_history.append(ep_rew)
 
-            wr_100 = sum(win_history) / len(win_history) if win_history else 0.0
+            wr_100 = (sum(1.0 for s in win_history if s == 1.0) / len(win_history)) if win_history else 0.0
             avg_rew_100 = sum(reward_history) / len(reward_history)
             status = "WIN " if winner == 1 else ("LOSE" if winner == 2 else "DRAW")
 

@@ -86,7 +86,7 @@ def ray_intersect_segment(ray_origin, ray_dir, p1, p2):
     if abs(dot) < 1e-6:
         return None # parallel
         
-    t1 = np.cross(v2, v1) / dot # distance along the ray
+    t1 = (v2[0] * v1[1] - v2[1] * v1[0]) / dot # distance along the ray
     t2 = np.dot(v1, v3) / dot   # position along the segment (0 to 1)
     
     if t1 >= 0.0 and 0.0 <= t2 <= 1.0:

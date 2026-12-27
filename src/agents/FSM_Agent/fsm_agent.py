@@ -20,7 +20,7 @@ CHÚ Ý VỀ HỆ TRỤC TỌA ĐỘ VÀ ÁNH XẠ (MAPPING) TỪ MÔ PHỎNG SA
 
 import math
 import numpy as np
-from src.env.config import AI_HZ, ROTATE_SPEED
+from src.env.config import AI_HZ, ROTATE_SPEED, STEPS_PER_AI, V_MAX_MPS, SENSOR_MAX_DIST_M
 
 
 class RobotState:
@@ -107,28 +107,23 @@ class SystemData:
 
 
 # ============================================================
-# Observation layout (OBS_SIZE = 21):
-#   [0]  v_fwd  (normalized -1..1)
-#   [1]  v_side (normalized)
-#   [2]  omega  (normalized)
-#   [3]  sin(global_angle)
-#   [4]  cos(global_angle)
-#   [5]  accel_x (normalized -1..1,  MAX_ACCEL_OBS=50 px/frame²)
-#   [6]  accel_y (normalized -1..1)
-#   [7]  pitch   (normalized -1..1 = -90..90°)
-#   [8]  roll    (normalized -1..1 = -90..90°)
-#   [9]  impact  (0 or 1)
-#   [10] sensor[-90°]   (0=contact, 1=nothing)
-#   [11] sensor[-45°]
-#   [12] sensor[0°]     (front)
-#   [13] sensor[45°]
-#   [14] sensor[90°]
-#   [15] edge_RR        (0=safe, 1=danger)
-#   [16] edge_FR
-#   [17] edge_FL
-#   [18] edge_RL
-#   [19] sin(angle_to_center)
-#   [20] cos(angle_to_center)
+# Observation layout (OBS_SIZE = 16):
+#   [0]  v_fwd   (normalized -1..1)
+#   [1]  omega   (normalized -1..1)
+#   [2]  accel_x (normalized -1..1,  MAX_ACCEL_OBS = 10G)
+#   [3]  accel_y (normalized -1..1,  MAX_ACCEL_OBS = 10G)
+#   [4]  pitch   (normalized -1..1 = -90..90°)
+#   [5]  roll    (normalized -1..1 = -90..90°)
+#   [6]  impact  (0 or 1)
+#   [7]  sensor[-90°]   (0=contact, 1=nothing)
+#   [8]  sensor[-45°]
+#   [9]  sensor[0°]     (front)
+#   [10] sensor[45°]
+#   [11] sensor[90°]
+#   [12] edge_RR        (0=safe, 1=danger)
+#   [13] edge_FR
+#   [14] edge_FL
+#   [15] edge_RL
 # ============================================================
 
 
@@ -257,11 +252,11 @@ class FSMAgent:
         # Số lượng frame trễ tương ứng với 33ms timing budget của VL53L1X
         delay_frames = int(round(33.0 / self.DT_MS))
 
-        # Trích xuất và trì hoãn dữ liệu ToF (chỉ số 10..14)
+        # Trích xuất và trì hoãn dữ liệu ToF (chỉ số 7..11 trong obs 16 phần tử)
         delayed_obs = np.copy(observation)
         if len(self.observation_history) > delay_frames:
             hist_obs = self.observation_history[-delay_frames - 1]
-            delayed_obs[10:15] = hist_obs[10:15]
+            delayed_obs[7:12] = hist_obs[7:12]
             # Giới hạn dung lượng hàng đợi
             self.observation_history = self.observation_history[-delay_frames - 2:]
 
@@ -285,18 +280,19 @@ class FSMAgent:
         data = self.sys_data
 
         # --- 1. Parse raw observation ---
-        data.dist = [float(obs[7 + k]) * 80.0 for k in range(5)]  # 5 ToF → cm
+        max_dist_cm = SENSOR_MAX_DIST_M * 100.0
+        data.dist = [float(obs[7 + k]) * max_dist_cm for k in range(5)]  # 5 ToF → cm
         data.line = [float(obs[12 + k]) for k in range(4)]   # 4 edge (0/1)
         data.pitch  = float(obs[4]) * 90.0   # restore degrees
         data.roll   = float(obs[5]) * 90.0
         data.accelX = float(obs[2])
         data.accelY = float(obs[3])
-        # Quy đổi v_0 từ normalized sang m/s (V_MAX_MPS = 1.9634)
-        data.v_0    = float(obs[0]) * 1.9634
+        # Quy đổi v_0 từ normalized sang m/s theo V_MAX_MPS thực tế của cấu hình
+        data.v_0    = float(obs[0]) * V_MAX_MPS
         
-        # Tích phân tương đối góc Yaw từ vận tốc góc Gyro (omega)
-        omega_deg_tick = math.degrees(float(obs[1]) * ROTATE_SPEED)
-        data.yaw    = (data.yaw + omega_deg_tick + 180) % 360 - 180
+        # Tích phân tương đối góc Yaw từ vận tốc góc Gyro (omega là rad/physics_tick → nhân STEPS_PER_AI)
+        omega_deg_ai_step = math.degrees(float(obs[1]) * ROTATE_SPEED) * STEPS_PER_AI
+        data.yaw    = (data.yaw + omega_deg_ai_step + 180) % 360 - 180
         # Sửa lỗi map ngược trục X của cảm biến quang học:
         # Sumo Env gửi về: [-90(R), -45(FR), 0(F), +45(FL), +90(L)]
         # Nhưng C++ FSM ngầm định: Âm = Trái (Left), Dương = Phải (Right).
@@ -327,6 +323,9 @@ class FSMAgent:
         if sum_weights > 0.0:
             data.enemy_angle = math.degrees(math.atan2(sum_x, sum_y))
 
+        # Cập nhật cờ mất mục tiêu trước khi tính vận tốc tiếp cận v_e
+        data.isTargetLost = all(dist_cm >= self.CONF_ENY for dist_cm in data.dist)
+
         # Kinematic calculations (matching SensorTask.cpp)
         # d is closest distance in mm
         d = min(data.dist) * 10.0  # cm -> mm
@@ -355,7 +354,7 @@ class FSMAgent:
             self.real_closingFast = False
             self.fast_trigger_time = 0
 
-        self.prev_d = d
+        self.prev_d = 8190.0 if data.isTargetLost else d
         data.v_e = self.real_v_e / 1000.0  # mm/s -> m/s
         data.closingFast = self.real_closingFast
 
@@ -388,9 +387,6 @@ class FSMAgent:
         # 4. Kích hoạt cờ nếu giật cục vượt ngưỡng
         ACC_IMPACT_TH = 0.45
         data.impactDetected = (impact_jolt > ACC_IMPACT_TH)
-        # isTargetLost: chỉ dựa vào sensor trước (dist[2]), như C++ gốc.
-        # Dùng min(dist) sẽ sai vì sensor hông thấy địch trong lúc DEF_SIDE_GUARD.
-        data.isTargetLost = all(d >= self.CONF_ENY for d in data.dist)
         data.edgeDetect     = self._compute_edge()
         data.liftedFront    = self._compute_lifted_front()
         data.liftedRear     = self._compute_lifted_rear()
@@ -968,9 +964,9 @@ class FSMAgent:
             self._enter_state(RobotState.DEF_EDGE_AVOID)
             return pwm_out
 
-        # --- FIX 4a: DYNAMIC TIMEOUT (Ép nhịp sinh học) ---
-        min_dist = min(data.dist)
-        dynamic_timeout = 200.0 + (min_dist * 500.0)
+        # --- FIX 4a: DYNAMIC TIMEOUT (Ép nhịp sinh học, 200ms..700ms theo khoảng cách chuẩn hóa) ---
+        min_dist_norm = min(data.dist) / (SENSOR_MAX_DIST_M * 100.0)
+        dynamic_timeout = 200.0 + (min_dist_norm * 500.0)
         
         if elapsed > dynamic_timeout: 
             if data.dist[2] < self.CONF_ENY:
@@ -1004,6 +1000,11 @@ class FSMAgent:
         # Chọn thời gian phanh: Ultra = 30000ms, Super = 1500ms, Thường = 250ms
         current_brake_target = 30000 if self.is_ultra_brake else (1500 if self.is_super_brake else 250)
 
+        # XẢ LỰC ÉP SỚM NẾU PHANH THƯỜNG VẪN BỊ CÀY LÙI MẠNH SAU 100ms
+        if not self.is_super_brake and not self.is_ultra_brake and elapsed > 100 and (data.accelX * 10.0) < -0.4:
+            self._enter_state(RobotState.ATK_STRIKE)
+            return pwm_out
+
         if elapsed >= current_brake_target:
             if self.is_ultra_brake:
                 self.super_brake_count = 0  # Xả đơ xong thì reset lại bộ đếm
@@ -1014,14 +1015,8 @@ class FSMAgent:
                 # Logic Brake chớp nhoáng 250ms nguyên bản
                 if data.dist[2] <= self.WARN_DIST and abs(data.enemy_angle) <= 15.0:
                     self.stalemate_cycles += 1
-                    
                     if self.stalemate_cycles >= 2:
-                        self.stalemate_cycles = 0  # Reset bộ đếm
-                        self._enter_state(RobotState.ATK_STRIKE)
-                    else:
-                        self._enter_state(RobotState.ATK_STRIKE)
-                # XẢ LỰC ÉP NẾU PHANH VẪN BỊ CÀY LÙI
-                elif (data.accelX * 10.0) < -0.4 and elapsed > 100:
+                        self.stalemate_cycles = 0
                     self._enter_state(RobotState.ATK_STRIKE)
                 else:
                     self.stalemate_cycles = 0 
@@ -1412,6 +1407,8 @@ class FSMAgent:
                 self.last_stand_stable_time = 0
         else:
             self.last_stand_stable_time = 0
+
+        return pwm_out
 
 
         

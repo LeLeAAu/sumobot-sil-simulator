@@ -12,7 +12,7 @@ class MLflowManager:
         self.best_reward = float('-inf')
 
     def load_config(self, config_path):
-        with open(config_path, "r") as f:
+        with open(config_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
 
     def start_run(self, run_name, config):

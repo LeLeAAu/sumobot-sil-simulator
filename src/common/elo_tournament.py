@@ -9,6 +9,7 @@ import torch
 from tqdm import tqdm
 
 from src.agents.PPO.agent import create_agent
+from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
 from src.common.tournament_plots import save_tournament_plots
 from src.env.sumo_env import SumoEnv
 from src.env.config import OBS_SIZE
@@ -72,12 +73,12 @@ def main():
     # Khởi tạo class ELO
     elo_sys = EloSystem(base_elo=args.base_elo, k_factor=args.k_factor)
 
-    # Quét model
+    # Quét model (bỏ qua file optimizer_*.pt)
     models_metadata = []
     for directory, arch_name in dir_map.items():
         if os.path.exists(directory):
             for f in os.listdir(directory):
-                if f.endswith(".pt"):
+                if f.endswith(".pt") and not f.startswith("optimizer"):
                     models_metadata.append({
                         "name": f,
                         "path": os.path.join(directory, f),
@@ -106,6 +107,10 @@ def main():
             }
             elo_ratings[model_id] = elo_sys.base_elo
 
+    if len(loaded_models) < 2:
+        print("\n[!] Không đủ 2 model hợp lệ sau khi nạp để tổ chức tournament.")
+        return
+
     model_ids = list(loaded_models.keys())
     env = SumoEnv(render_mode=False)
 
@@ -119,22 +124,34 @@ def main():
             m_a_data = loaded_models[id_a]
             m_b_data = loaded_models[id_b]
 
-            for _ in range(args.fights):
-                state = env.reset(randPositions=True)
-                if isinstance(state, tuple): state = state[0]
-                
+            for fight_idx in range(args.fights):
+                env.reset(randPositions=True)
+                apply_robot_stats(env, ROBOT_1_STATS, ROBOT_2_STATS)
+                state = env._get_all_state_vecs()
+                env.last_state_vecs = state
+
+                # Đảo bên luân phiên để tránh thiên vị vị trí xuất phát
+                swap_sides = (fight_idx % 2 == 1)
+                r1_data = m_b_data if swap_sides else m_a_data
+                r2_data = m_a_data if swap_sides else m_b_data
+
                 done, steps = False, 0
                 while not done and steps < MAX_STEPS:
-                    act_a = get_tournament_action(m_a_data["model"], m_a_data["arch"], state[0], DEVICE)
-                    act_b = get_tournament_action(m_b_data["model"], m_b_data["arch"], state[1], DEVICE)
+                    act_1 = get_tournament_action(r1_data["model"], r1_data["arch"], state[0], DEVICE)
+                    act_2 = get_tournament_action(r2_data["model"], r2_data["arch"], state[1], DEVICE)
                     
-                    state, _, done, info = env.step(act_a, act_b)
+                    state, _, done, info = env.step(act_1, act_2)
                     if isinstance(state, tuple): state = state[0]
                     steps += 1
 
-                # Phân định kết quả và cập nhật ELO qua class EloSystem
+                # Phân định kết quả theo góc nhìn của id_a và cập nhật ELO qua class EloSystem
                 winner = info.get("winner")
-                score = 1.0 if winner == 1 else (0.0 if winner == 2 else 0.5)
+                if winner == 1:
+                    score = 0.0 if swap_sides else 1.0
+                elif winner == 2:
+                    score = 1.0 if swap_sides else 0.0
+                else:
+                    score = 0.5
                 
                 elo_ratings[id_a], elo_ratings[id_b] = elo_sys.update_ratings(
                     elo_ratings[id_a], elo_ratings[id_b], score

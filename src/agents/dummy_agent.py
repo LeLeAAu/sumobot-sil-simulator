@@ -1,5 +1,6 @@
 import math
 import numpy as np
+from src.env.config import AI_HZ, SENSOR_MAX_DIST_M, V_MAX_MPS
 
 class RobotState:
     """Các trạng thái tối giản cần thiết cho logic chiến đấu cơ bản"""
@@ -41,9 +42,14 @@ class DummyAgent:
         self.current_state    = RobotState.SEARCH_ENEMY
         self.current_time     = 0
         self.state_start_time = 0
-        self.DT_MS            = 33.3  # Giả định ~30Hz
+        self.DT_MS            = 1000.0 / AI_HZ  # Đồng bộ đúng tần số AI_HZ của môi trường
+        self.edge_escape_pwm  = [-self.PWM_HALF, -int(self.PWM_HALF * 0.8)]
 
         self.sys_data = SystemData()
+
+        # Flat attrs cho renderer
+        self.enemy_angle = 0.0
+        self.v_0 = 0.0
 
     @property
     def current_state_name(self):
@@ -69,8 +75,9 @@ class DummyAgent:
         data = self.sys_data
 
         # 1. Đọc cảm biến khoảng cách (ToF) và lề (TCRT)
-        data.dist = [float(obs[7 + k]) * 80.0 for k in range(5)]
+        data.dist = [float(obs[7 + k]) * (SENSOR_MAX_DIST_M * 100.0) for k in range(5)]
         data.line = [float(obs[12 + k]) for k in range(4)]
+        self.v_0 = float(obs[0]) * V_MAX_MPS
 
         # 2. Phát hiện vạch
         data.edgeDetect = any(l > 0.5 for l in data.line)
@@ -92,6 +99,8 @@ class DummyAgent:
             data.isTargetLost = False
         else:
             data.isTargetLost = True
+
+        self.enemy_angle = data.enemy_angle
 
     # ==========================================================
     # LOGIC CHUYỂN TRẠNG THÁI (SAFETY & OVERRIDES)
@@ -153,16 +162,29 @@ class DummyAgent:
         return [self.PWM_HALF, self.PWM_HALF]
 
     def _state_11(self):  # DEF_EDGE_AVOID
-        """Lùi lại để thoát khỏi vạch trắng"""
+        """Thoát khỏi vạch trắng theo hướng an toàn (trước -> lùi, sau -> tiến)"""
+        data = self.sys_data
         elapsed = self.current_time - self.state_start_time
+
+        # Cập nhật hướng thoát dựa trên góc chạm vạch: [0]=RR, [1]=FR, [2]=FL, [3]=RL
+        if data.edgeDetect:
+            rr, fr, fl, rl = [x > 0.5 for x in data.line]
+            front_hit = fl or fr
+            rear_hit = rl or rr
+            if rear_hit and not front_hit:
+                # Chạm vạch sau -> tiến lên để không tự lùi rơi khỏi sàn
+                self.edge_escape_pwm = [self.PWM_HALF, int(self.PWM_HALF * 0.8)]
+            elif fl and not fr:
+                self.edge_escape_pwm = [-int(self.PWM_HALF * 0.8), -self.PWM_HALF]
+            else:
+                self.edge_escape_pwm = [-self.PWM_HALF, -int(self.PWM_HALF * 0.8)]
         
-        # Nếu đã lùi được 400ms thì chuyển sang tìm kiếm
-        if elapsed > 400:
+        # Nếu đã thoát được 400ms (và không còn đạp vạch) thì chuyển sang tìm kiếm
+        if elapsed > 400 and not data.edgeDetect:
             self._enter_state(RobotState.SEARCH_ENEMY)
             return [0, 0]
 
-        # Vừa lùi vừa hơi bẻ lái nhẹ để tránh đâm thẳng lại
-        return [-self.PWM_HALF, -int(self.PWM_HALF * 0.8)]
+        return self.edge_escape_pwm
 
     # ==========================================================
     # XUẤT TÍN HIỆU

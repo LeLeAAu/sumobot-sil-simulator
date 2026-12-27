@@ -20,7 +20,7 @@ from src.agents.dummy_agent import DummyAgent
 from src.agents.real_dummy_agent import RealDummyAgent
 
 # Import MLflowManager đã có sẵn trong dự án
-from mlflow_utils import MLflowManager
+from src.common.mlflow_utils import MLflowManager
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -169,20 +169,21 @@ def get_action(p_type, arch, state_vec, model):
 
 def apply_robot_stats(env, stats1, stats2):
     for robot, stats in zip(env.robots, [stats1, stats2]):
-        if "mass" in stats:
-            robot.mass = stats["mass"]
-            robot.I = (1.0 / 12.0) * robot.mass * (robot.width**2 + robot.width**2)
         if "width_scale" in stats:
             robot.width = int(robot.width * stats["width_scale"])
-        if "friction" in stats:
-            robot.friction = stats["friction"]
-        if "lateral_friction" in stats:
-            robot.lateral_friction = stats["lateral_friction"]
+        if "mass" in stats:
+            robot.mass = stats["mass"]
+        # Luôn tính lại mô-men quán tính I SAU khi đã áp dụng cả mass và width_scale
+        robot.I = (1.0 / 12.0) * robot.mass * (robot.width**2 + robot.width**2)
         if "motor_cfg" in stats:
             robot.motor_cfg = stats["motor_cfg"]
             robot._r_motor = robot.motor_cfg.get_r_motor()
             robot._ke      = robot.motor_cfg.get_ke()
             robot._update_motor_physics()
+        if "friction" in stats:
+            robot.friction = stats["friction"] * getattr(robot, "rolling_resist_multiplier", 1.0)
+        if "lateral_friction" in stats:
+            robot.lateral_friction = stats["lateral_friction"]
         if "driver_cfg" in stats:
             robot.driver_cfg = stats["driver_cfg"]
         if "battery_cfg" in stats:
@@ -219,8 +220,10 @@ def main():
 
     try:
         while True:
-            raw_state = env.reset(randPositions=True)
+            env.reset(randPositions=True)
             apply_robot_stats(env, ROBOT_1_STATS, ROBOT_2_STATS)
+            raw_state = env._get_all_state_vecs()
+            env.last_state_vecs = raw_state
             
             if hasattr(m1, 'reset'): m1.reset()
             if hasattr(m2, 'reset'): m2.reset()
@@ -285,11 +288,11 @@ def main():
                 total_r1 += r1_s
                 total_r2 += r2_s
 
-                # Bắn log lên MLflow (Định kì mỗi 10 steps để tránh nghẽn I/O)
+                # Bắn log lên MLflow (Định kì mỗi 10 steps để tránh nghẽn I/O; phân biệt R1/R2 tránh trùng key)
                 if global_step % 10 == 0:
                     mlflow_mgr.log_metrics(global_step, {
-                        f"Cumulative_Reward_{PLAYER_1_ARCH}": total_r1,
-                        f"Cumulative_Reward_{PLAYER_2_ARCH}": total_r2
+                        f"Cumulative_Reward_R1_{PLAYER_1_ARCH}": total_r1,
+                        f"Cumulative_Reward_R2_{PLAYER_2_ARCH}": total_r2
                     })
 
                 sys.stdout.write(
@@ -302,8 +305,10 @@ def main():
                 step_count += 1
                 global_step += 1
                 
+                name_1 = os.path.basename(MODEL_1_PATH) if MODEL_1_PATH else PLAYER_1_TYPE.upper()
+                name_2 = os.path.basename(MODEL_2_PATH) if MODEL_2_PATH else PLAYER_2_TYPE.upper()
                 env.render(
-                    names=[os.path.basename(MODEL_1_PATH), os.path.basename(MODEL_2_PATH)],
+                    names=[name_1, name_2],
                     archs=[PLAYER_1_ARCH.upper(), PLAYER_2_ARCH.upper()],
                     agents=[m1, m2]
                 )

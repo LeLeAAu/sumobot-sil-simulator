@@ -1,3 +1,6 @@
+from src.env.config import ARENA_INNER_DIAMETER_M, M_TO_PX
+
+
 def get_reward(env, info, done, state_vec, is_collision):
     # ==========================================
     # 1. KẾT QUẢ TRẬN ĐẤU (TERMINAL REWARDS)
@@ -10,10 +13,10 @@ def get_reward(env, info, done, state_vec, is_collision):
         time_ratio = min(1.0, steps / max_steps)
         
         if winner == 1:
-            return 150.0 + 250.0 * (1.0 - time_ratio)
+            return float(150.0 + 250.0 * (1.0 - time_ratio))
         if winner == 2:
-            return -200
-        return -150
+            return -200.0
+        return -150.0
 
     r = 0.0
 
@@ -45,7 +48,8 @@ def get_reward(env, info, done, state_vec, is_collision):
     if not sees_opponent:
         r -= 0.03
 
-    if tof_front < 1.0 and omega < 0.3:
+    # Chỉ thưởng bám thẳng khi robot thực sự đang tiến lên (tránh bẫy đứng yên nhìn địch)
+    if tof_front < 1.0 and omega < 0.3 and v_fwd > 0.1:
         r += 0.04 * (1.0 - tof_front)
 
     # ==========================================
@@ -61,9 +65,9 @@ def get_reward(env, info, done, state_vec, is_collision):
         if r2_dist is not None and r2_dist_prev is not None:
             delta_dist_px = r2_dist - r2_dist_prev
             
-            # Khuyến khích cày ủi thực tế (Đã scale 5.0 để cân bằng với các hệ số vật lý)
-            if delta_dist_px > 2.0:
-                delta_dist_m = delta_dist_px / 387.0
+            # Khuyến khích cày ủi thực tế (ở 120Hz mỗi step đẩy địch được ~0.3–1.8px)
+            if delta_dist_px > 0.2:
+                delta_dist_m = delta_dist_px / M_TO_PX
                 r += 5.0 * delta_dist_m
 
         self_dot = info.get("r1_dot", 0.0)
@@ -132,7 +136,7 @@ def get_reward(env, info, done, state_vec, is_collision):
     # ==========================================
     r1_dist = info.get("r1_dist")
     if r1_dist is not None:
-        r_inner_px = 184.0 
+        r_inner_px = (ARENA_INNER_DIAMETER_M / 2.0) * M_TO_PX
         dist_norm = min(1.0, r1_dist / r_inner_px)
         
         # [FIXED] Chống "Nằm ườn": Chỉ cấp phát điểm Ring Control khi ĐANG CHỈ MẶT VỀ PHÍA ĐỐI THỦ

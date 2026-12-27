@@ -41,15 +41,15 @@ def create_agent(input_features, hidden_dimensions):
 def get_distribution(action_params):
     mu, raw_sigma = torch.chunk(action_params, 2, dim=-1)
     mu = torch.tanh(mu)
-    sigma = f.softplus(raw_sigma) + 1e-3
+    sigma = torch.clamp(f.softplus(raw_sigma) + 1e-3, max=2.0)
     return distributions.Normal(mu, sigma)
 
 
 def calculate_returns(rewards, discount_factor, last_value, masks):
-    returns = torch.zeros_like(torch.tensor(rewards))
-    R = last_value
+    returns = torch.zeros(len(rewards), dtype=torch.float32)
+    R = float(last_value)
     for t in reversed(range(len(rewards))):
-        R = rewards[t] + discount_factor * R * masks[t]
+        R = float(rewards[t]) + discount_factor * R * float(masks[t])
         returns[t] = R
     return returns
 
@@ -70,30 +70,44 @@ def calculate_losses(surr_loss, entropy, entropy_coeff, returns, value_pred):
     return policy_loss, value_loss
 
 
-def collect_trajectories(env, agent, discount_factor, device):
+def collect_trajectories(env, agent, discount_factor, device, opponent_agent=None, reward_fn=None, max_steps=1000):
     states, actions, log_probs, values, rewards, masks = [], [], [], [], [], []
-    state = env.reset()
-    if isinstance(state, tuple):
-        state = state[0]
+    state_vecs = env.reset()
+    if isinstance(state_vecs, tuple):
+        state_vecs = state_vecs[0]
 
     done = False
-    episode_reward = 0
+    episode_reward = 0.0
+    steps = 0
 
-    while not done:
-        state_tensor = torch.FloatTensor(state).to(device).unsqueeze(0)
+    while not done and steps < max_steps:
+        state_tensor = torch.FloatTensor(state_vecs[0]).to(device).unsqueeze(0)
         states.append(state_tensor)
 
-        action_params, value_pred = agent(state_tensor)
-        dist = get_distribution(action_params)
+        with torch.no_grad():
+            action_params, value_pred = agent(state_tensor)
+            dist = get_distribution(action_params)
+            action = dist.sample()
+            log_prob = dist.log_prob(action).sum(dim=-1)
 
-        action = dist.sample()
-        action_clipped = torch.clamp(action, -1.0, 1.0)
+        action_clipped = torch.clamp(action, -1.0, 1.0).cpu().numpy()[0]
+        opp_action = opponent_agent.select_action(state_vecs[1]) if opponent_agent is not None else [0.0, 0.0]
 
-        log_prob = dist.log_prob(action).sum(dim=-1)
-
-        next_state_vecs, reward, done, info = env.step(action_clipped.cpu().numpy()[0])
+        next_state_vecs, env_rewards, env_done, info = env.step(action_clipped, opp_action)
         if isinstance(next_state_vecs, tuple):
             next_state_vecs = next_state_vecs[0]
+
+        steps += 1
+        if env_done:
+            done = True
+        elif steps >= max_steps:
+            done = True
+            info["winner"] = 0
+
+        if reward_fn is not None:
+            reward = float(reward_fn(env, info, done, next_state_vecs[0], info.get("is_collision", False)))
+        else:
+            reward = float(env_rewards[0]) if isinstance(env_rewards, (list, tuple)) else float(env_rewards)
 
         actions.append(action)
         log_probs.append(log_prob)
@@ -101,7 +115,7 @@ def collect_trajectories(env, agent, discount_factor, device):
         rewards.append(reward)
         masks.append(1.0 - float(done))
 
-        state = next_state_vecs
+        state_vecs = next_state_vecs
         episode_reward += reward
 
     # Prepare data for training
@@ -111,7 +125,7 @@ def collect_trajectories(env, agent, discount_factor, device):
     values = torch.cat(values).squeeze(-1).detach()
 
     with torch.no_grad():
-        _, last_value = agent(torch.FloatTensor(state).to(device).unsqueeze(0))
+        _, last_value = agent(torch.FloatTensor(state_vecs[0]).to(device).unsqueeze(0))
         last_value = last_value.item()
 
     returns = calculate_returns(rewards, discount_factor, last_value, masks).to(device)

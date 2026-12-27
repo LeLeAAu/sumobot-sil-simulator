@@ -69,17 +69,18 @@ class SumoRenderer:
     def _draw_status_bar(self, label, value_norm, col_lo, col_hi, anchor_x, y, align, gap=155):
         BAR_W, BAR_H = 120, 10
         lbl_surf = self.font_info.render(label, True, (80, 80, 80))
+        v_clamped = max(0.0, min(1.0, float(value_norm)))
         
         if align == "left":
             self.screen.blit(lbl_surf, (anchor_x, y))
             bar_x = anchor_x + gap # Cố định vị trí Bar
             
             pygame.draw.rect(self.screen, (220, 220, 220), (bar_x, y, BAR_W, BAR_H))
-            filled = int(max(0.0, min(1.0, value_norm)) * BAR_W)
+            filled = int(v_clamped * BAR_W)
             if filled > 0:
-                rc = int(col_lo[0] + (col_hi[0] - col_lo[0]) * value_norm)
-                gc = int(col_lo[1] + (col_hi[1] - col_lo[1]) * value_norm)
-                bc = int(col_lo[2] + (col_hi[2] - col_lo[2]) * value_norm)
+                rc = int(col_lo[0] + (col_hi[0] - col_lo[0]) * v_clamped)
+                gc = int(col_lo[1] + (col_hi[1] - col_lo[1]) * v_clamped)
+                bc = int(col_lo[2] + (col_hi[2] - col_lo[2]) * v_clamped)
                 pygame.draw.rect(self.screen, (rc, gc, bc), (bar_x, y, filled, BAR_H))
             pygame.draw.rect(self.screen, (100, 100, 100), (bar_x, y, BAR_W, BAR_H), 1)
 
@@ -88,11 +89,11 @@ class SumoRenderer:
             bar_x = anchor_x - gap - BAR_W # Cố định vị trí Bar bên phải
             
             pygame.draw.rect(self.screen, (220, 220, 220), (bar_x, y, BAR_W, BAR_H))
-            filled = int(max(0.0, min(1.0, value_norm)) * BAR_W)
+            filled = int(v_clamped * BAR_W)
             if filled > 0:
-                rc = int(col_lo[0] + (col_hi[0] - col_lo[0]) * value_norm)
-                gc = int(col_lo[1] + (col_hi[1] - col_lo[1]) * value_norm)
-                bc = int(col_lo[2] + (col_hi[2] - col_lo[2]) * value_norm)
+                rc = int(col_lo[0] + (col_hi[0] - col_lo[0]) * v_clamped)
+                gc = int(col_lo[1] + (col_hi[1] - col_lo[1]) * v_clamped)
+                bc = int(col_lo[2] + (col_hi[2] - col_lo[2]) * v_clamped)
                 pygame.draw.rect(self.screen, (rc, gc, bc), (bar_x + BAR_W - filled, y, filled, BAR_H))
             pygame.draw.rect(self.screen, (100, 100, 100), (bar_x, y, BAR_W, BAR_H), 1)
 
@@ -326,7 +327,7 @@ class SumoRenderer:
                     val = observations[i][j]
 
                     if j in TOF_INDICES:
-                        cm = val * 80.0
+                        cm = val * (SENSOR_MAX_DIST_M * 100.0)
                         val_str = f"{cm:5.1f}cm"
                         if cm >= 55:      val_color = (60, 60, 60)
                         elif cm >= 30:    val_color = (0, 150, 0)
@@ -383,11 +384,11 @@ class SumoRenderer:
             self._draw_status_bar(lbl, v_norm, (180, 50, 50), (50, 210, 100), anchor_x, y, align, gap=155)
             y += 16
 
-            # I_motor
+            # I_motor (tổng dòng của cả 2 motor → tối đa 2 * stall_current_a)
             i_motor = robot.motor_current_a
-            i_stall = robot.motor_cfg.stall_current_a
-            i_norm  = min(1.0, i_motor / i_stall) if i_stall > 0 else 0.0
-            lbl = f"I: {i_motor:.1f}A/{i_stall:.0f}A"
+            i_stall_total = robot.motor_cfg.stall_current_a * 2.0
+            i_norm  = min(1.0, i_motor / i_stall_total) if i_stall_total > 0 else 0.0
+            lbl = f"I: {i_motor:.1f}A/{i_stall_total:.0f}A"
             self._draw_status_bar(lbl, i_norm, (50, 180, 80), (255, 80, 30), anchor_x, y, align, gap=155)
             y += 16
 
@@ -449,8 +450,9 @@ class SumoRenderer:
                 pygame.draw.rect(self.screen, (220, 220, 220), (box_x, curr_y, BAR_W, bar_height))
 
                 mid_x = box_x + BAR_W // 2
-                fill_w = int((val / 1.0) * (BAR_W / 2))
-                bar_color = (0, 180, 0) if val > 0 else (180, 0, 0)
+                val_clamped = max(-1.0, min(1.0, float(val)))
+                fill_w = int(val_clamped * (BAR_W / 2))
+                bar_color = (0, 180, 0) if val_clamped > 0 else (180, 0, 0)
 
                 # Đảo chiều hướng vẽ đối xứng cho ROBOT 2 (bên phải screen)
                 if align != "left":
