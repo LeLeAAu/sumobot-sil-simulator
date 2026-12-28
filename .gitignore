@@ -167,6 +167,9 @@ models/checkpoints/**/model_final_interrupt.pt
 models/checkpoints/**/model_ep*.pt
 models/checkpoints/**/curriculum_state.json
 models/checkpoints/**/history/
+models/checkpoints/**/backups/
+models/checkpoints/**/train_live.*
+models/checkpoints/**/STOP_TRAIN
 
 # OS junk
 Thumbs.db

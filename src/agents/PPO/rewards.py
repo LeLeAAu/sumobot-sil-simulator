@@ -157,8 +157,19 @@ def get_reward(env, info, done, state_vec, is_collision, max_steps: float = 1000
         elif dist_norm > 0.90:
             r -= 0.02
 
+    # Bảo vệ nhiệt & Traction Control thực tế:
+    # Khi đang ghìm kẹt mặt đối mặt (|v| < 0.15), đè 100% ga lúc bánh trượt chỉ đốt nóng motor mà không tăng lực đẩy.
+    # Khuyến khích PPO điều tiết ga hợp lý (~35–68%) hoặc đổi góc thay vì tự nướng chín motor lên 100%.
     stall_heat = float(info.get("r1_stall_heat", 0.0))
-    if stall_heat > 0.85 and not (is_collision and self_dot >= 0.5):
-        r -= 0.015
+    if stall_heat > 0.60:
+        r -= 0.025 * ((stall_heat - 0.60) / 0.40)
+
+    r1_act = info.get("r1_action")
+    if is_collision and abs(v_fwd) < 0.15 and r1_act is not None:
+        throt = float(r1_act[0])
+        if info.get("r1_slipping", False) and abs(throt) > 0.72 and stall_heat > 0.30:
+            r -= 0.015
+        elif self_dot > 0.6 and 0.25 <= throt <= 0.68 and stall_heat < 0.55:
+            r += 0.010
 
     return float(r)

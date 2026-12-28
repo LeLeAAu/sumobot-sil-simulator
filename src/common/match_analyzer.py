@@ -38,6 +38,11 @@ from src.agents.FSM_Agent.fsm_agent import FSMAgent
 from src.agents.dummy_agent import DummyAgent
 from src.agents.real_dummy_agent import RealDummyAgent
 from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
+from src.env.opponent_profiles import (
+    get_opponent_profile,
+    list_opponent_profiles,
+    sample_utc_opponent_profile,
+)
 
 
 class _PPOEvalWrapper:
@@ -90,6 +95,7 @@ def run_analysis(
     seed: int = 42,
     out_dir: str = "results/analysis",
     equal_hardware: bool = False,
+    p2_profile: str = "default",
 ):
     os.makedirs(out_dir, exist_ok=True)
     np.random.seed(seed)
@@ -99,12 +105,17 @@ def run_analysis(
     a2_agent = _make_agent(p2_kind, model_path=p2_model, power_scale=p2_power)
 
     stats1 = ROBOT_1_STATS
-    stats2 = ROBOT_1_STATS if equal_hardware else ROBOT_2_STATS
 
     round_reports = []
     worst_loss_trace = None
 
     for rnd in range(1, rounds + 1):
+        if p2_profile == "utc_pool":
+            stats2 = sample_utc_opponent_profile()
+        elif p2_profile != "default":
+            stats2 = get_opponent_profile(p2_profile)
+        else:
+            stats2 = ROBOT_1_STATS if equal_hardware else ROBOT_2_STATS
         sc_idx = env.scenario_index
         env.reset(randPositions=True)
         apply_robot_stats(env, stats1, stats2)
@@ -375,6 +386,12 @@ if __name__ == "__main__":
     parser.add_argument("--p2-model", type=str, default="")
     parser.add_argument("--p2-power", type=float, default=1.0, help="Power scale for DummyAgent P2 (0.25..1.0)")
     parser.add_argument("--equal-hw", action="store_true", help="Use identical ROBOT_1_STATS for both bots")
+    parser.add_argument(
+        "--p2-profile",
+        type=str,
+        default="default",
+        help=f"Opponent hardware profile: 'default', 'utc_pool', or one of {list_opponent_profiles()}",
+    )
     parser.add_argument("--out-dir", type=str, default="results/analysis")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -388,6 +405,7 @@ if __name__ == "__main__":
         p2_model=args.p2_model,
         p2_power=args.p2_power,
         equal_hardware=args.equal_hw,
+        p2_profile=args.p2_profile,
         out_dir=args.out_dir,
         seed=args.seed,
     )

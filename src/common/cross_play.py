@@ -1,4 +1,5 @@
 import argparse
+import copy
 import glob
 import os
 import sys
@@ -16,7 +17,12 @@ import torch
 from src.agents.PPO.rewards import get_reward
 from src.agents.PPO.agent import create_agent as create_ppo_agent
 from src.env.sumo_env import SumoEnv
-from src.env.config import OBS_SIZE, STEPS_PER_AI, MotorConfig, DriverConfig, BatteryConfig
+from src.env.config import OBS_SIZE, ROBOT_SIZE_PX, STEPS_PER_AI, MotorConfig, DriverConfig, BatteryConfig
+from src.env.opponent_profiles import (
+    get_opponent_profile,
+    list_opponent_profiles,
+    sample_utc_opponent_profile,
+)
 from src.agents.FSM_Agent.fsm_agent import FSMAgent
 from src.agents.dummy_agent import DummyAgent
 from src.agents.real_dummy_agent import RealDummyAgent
@@ -136,10 +142,20 @@ ROBOT_2_STATS = {
 }
 
 def find_latest_ppo_model():
-    """Tự động tìm file checkpoint PPO (.pt) mới nhất (loại trừ optimizer)."""
+    """Tự động tìm checkpoint PPO tốt nhất (ưu tiên model_best.pt / ppo_master.pt, sau đó mới tới file mới nhất)."""
+    best_candidates = [
+        p for p in [
+            "models/checkpoints/PPO/model_best.pt",
+            "models/checkpoints/PPO_SelfPlay/ppo_master.pt",
+        ]
+        if os.path.exists(p)
+    ]
+    if best_candidates:
+        best_candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        return best_candidates[0]
+
     search_patterns = [
         "models/checkpoints/PPO/model_*.pt",
-        "models/checkpoints/PPO_SelfPlay/ppo_master.pt",
         "models/checkpoints/PPO_SelfPlay/model_*.pt",
     ]
     candidates = []
@@ -151,7 +167,7 @@ def find_latest_ppo_model():
             candidates.append(path)
     if not candidates:
         return ""
-    # Ưu tiên file được cập nhật mới nhất trên đĩa
+    # Fallback: file được cập nhật mới nhất trên đĩa
     candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return candidates[0]
 
@@ -217,14 +233,15 @@ def get_action(p_type, arch, state_vec, model):
 
 def apply_robot_stats(env, stats1, stats2):
     for robot, stats in zip(env.robots, [stats1, stats2]):
+        robot.width = ROBOT_SIZE_PX
         if "width_scale" in stats:
-            robot.width = int(robot.width * stats["width_scale"])
+            robot.width = int(round(ROBOT_SIZE_PX * stats["width_scale"]))
         if "mass" in stats:
             robot.mass = stats["mass"]
         # Luôn tính lại mô-men quán tính I SAU khi đã áp dụng cả mass và width_scale
         robot.I = (1.0 / 12.0) * robot.mass * (robot.width**2 + robot.width**2)
         if "motor_cfg" in stats:
-            robot.motor_cfg = stats["motor_cfg"]
+            robot.motor_cfg = copy.deepcopy(stats["motor_cfg"])
             robot._r_motor = robot.motor_cfg.get_r_motor()
             robot._ke      = robot.motor_cfg.get_ke()
             robot._update_motor_physics()
@@ -233,9 +250,12 @@ def apply_robot_stats(env, stats1, stats2):
         if "lateral_friction" in stats:
             robot.lateral_friction = stats["lateral_friction"]
         if "driver_cfg" in stats:
-            robot.driver_cfg = stats["driver_cfg"]
+            robot.driver_cfg = copy.deepcopy(stats["driver_cfg"])
         if "battery_cfg" in stats:
-            robot.battery = stats["battery_cfg"]
+            robot.battery = copy.deepcopy(stats["battery_cfg"])
+            robot.battery.v_actual = robot.battery.nominal_voltage
+            robot.battery.i_total = 0.0
+            robot.battery.sag_v = 0.0
 
 def parse_args():
     parser = argparse.ArgumentParser(description="SumoBot SIL Cross-Play Viewer (Inference Only)")
@@ -247,6 +267,12 @@ def parse_args():
     parser.add_argument("--p2-model", type=str, default=MODEL_2_PATH, help="Path to P2 model or 'auto' for latest PPO")
     parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
     parser.add_argument("--equal-hw", action="store_true", help="Use identical ROBOT_1_STATS for both robots")
+    parser.add_argument(
+        "--p2-profile",
+        type=str,
+        default="default",
+        help=f"Opponent hardware profile: 'default', 'utc_pool' (random per round), or one of {list_opponent_profiles()}",
+    )
     parser.add_argument("--no-mlflow", action="store_true", help="Disable MLflow logging (pure viewer mode)")
     return parser.parse_args()
 
@@ -294,18 +320,33 @@ def main():
         return
 
     stats1 = ROBOT_1_STATS
-    stats2 = ROBOT_1_STATS if args.equal_hw else ROBOT_2_STATS
+    p2_profile_mode = args.p2_profile.strip()
 
     scores = [0, 0]
     round_count = 0
     global_step = 0
 
-    print(f"\nCROSS-PLAY (EVAL ONLY): {p1_arch.upper()} vs {p2_arch.upper()} | Equal HW: {args.equal_hw}")
+    print(
+        f"\nCROSS-PLAY (EVAL ONLY): {p1_arch.upper()} vs {p2_arch.upper()} "
+        f"| Equal HW: {args.equal_hw} | P2 Profile: {p2_profile_mode}"
+    )
 
     try:
         while True:
+            if p2_profile_mode == "utc_pool":
+                stats2 = sample_utc_opponent_profile()
+                p2_hw_tag = stats2["short_label"]
+            elif p2_profile_mode != "default":
+                stats2 = get_opponent_profile(p2_profile_mode)
+                p2_hw_tag = stats2["short_label"]
+            else:
+                stats2 = ROBOT_1_STATS if args.equal_hw else ROBOT_2_STATS
+                p2_hw_tag = ""
+
             env.reset(randPositions=True)
             apply_robot_stats(env, stats1, stats2)
+            if p2_hw_tag:
+                print(f"[Round {round_count + 1}] P2 Hardware: {stats2['short_label']} ({stats2['description']})")
             raw_state = env._get_all_state_vecs()
             env.last_state_vecs = raw_state
 
@@ -385,7 +426,8 @@ def main():
                 global_step += 1
 
                 name_1 = os.path.basename(p1_model_path) if p1_model_path else p1_type.upper()
-                name_2 = os.path.basename(p2_model_path) if p2_model_path else p2_type.upper()
+                name_2_base = os.path.basename(p2_model_path) if p2_model_path else p2_type.upper()
+                name_2 = f"{name_2_base}[{p2_hw_tag}]" if p2_hw_tag else name_2_base
                 env.render(
                     names=[name_1, name_2],
                     archs=[p1_arch.upper(), p2_arch.upper()],

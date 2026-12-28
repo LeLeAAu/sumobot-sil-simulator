@@ -459,9 +459,9 @@ class SumoRobot:
                     brake_factor = max(0.0, min(1.0, self.motor_cfg.gear_backdrive_friction))
 
                 if brake_factor > 0.0 and abs(v_wheel_px) > 1e-9:
-                    # Nếu đang bị cú đâm nhanh phá khóa tĩnh -> trượt trên ma sát động (0.65x);
+                    # Nếu đang bị cú đâm nhanh phá khóa tĩnh -> trượt trên ma sát động (0.80x cao su mềm 33A);
                     # nếu giữ nguyên thế phanh -> giữ toàn bộ ma sát tĩnh μ_s
-                    mu_brake = (STATIC_FRICTION_COEFF * 0.65) if self.static_lock_broken_ticks > 0 else STATIC_FRICTION_COEFF
+                    mu_brake = (STATIC_FRICTION_COEFF * 0.80) if self.static_lock_broken_ticks > 0 else STATIC_FRICTION_COEFF
                     f_max = (mu_brake * self.grip_multiplier * self.surface_friction_scale *
                              self.normal_load_scale * (self.mass / 2.0) * GRAVITY_MPS2 * brake_factor)
                     f_stop = abs(v_ms) * (self.mass / 2.0) * PHYSICS_HZ
@@ -507,7 +507,8 @@ class SumoRobot:
         
         # Tính toán lại hệ số ma sát thực tế (bề rộng + Shore A + mặt sàn/vạch trắng/bụi)
         mu_static_eff = STATIC_FRICTION_COEFF * self.grip_multiplier * self.surface_friction_scale
-        mu_kinetic_eff = (STATIC_FRICTION_COEFF * 0.65) * self.grip_multiplier * self.surface_friction_scale
+        # Cao su mềm 33A trên gỗ sơn nhám giữ ~80% độ bám khi trượt (không tụt đột ngột 35% như nhựa cứng trên băng)
+        mu_kinetic_eff = (STATIC_FRICTION_COEFF * 0.80) * self.grip_multiplier * self.surface_friction_scale
 
         # Lực bám cực đại theo bề rộng lốp
         max_f_static = mu_static_eff * f_normal
@@ -643,7 +644,24 @@ class SumoRobot:
         self.v += accel_px
         self.omega += alpha_rad_tick
 
-        # Rolling resistance nhẹ
+        # Momen cản xoay thực tế (Tire Contact-Patch Scrubbing + ma sát trượt mũi lưỡi ủi trước):
+        # Giúp xe xoay vẫn nhanh (~500-550°/s) nhưng hãm dứt khoát, không bị trôi lố "như trượt băng" khi khóa mục tiêu
+        if abs(self.omega) > 1e-9:
+            omega_rads = self.omega * PHYSICS_HZ
+            f_normal_total = self.mass * GRAVITY_MPS2 * max(0.15, self.normal_load_scale)
+            width_scrub = min(1.6, self.motor_cfg.wheel_width_m / 0.020)
+            t_coulomb = (
+                0.24 * f_normal_total * (self.wheel_track_m / 2.0)
+                * self.surface_friction_scale * width_scrub
+            )
+            t_viscous = 0.075 * abs(omega_rads) * self.surface_friction_scale * max(0.2, self.normal_load_scale)
+            domega_scrub = ((t_coulomb + t_viscous) / I_m2) / (PHYSICS_HZ**2)
+            if abs(self.omega) <= domega_scrub:
+                self.omega = 0.0
+            else:
+                self.omega -= math.copysign(domega_scrub, self.omega)
+
+        # Rolling resistance nhẹ (chạy thẳng)
         self.v     *= 1.0 - self.friction
         self.omega *= 1.0 - self.friction
 

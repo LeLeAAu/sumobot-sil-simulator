@@ -48,9 +48,10 @@ Use the provided Windows batch launchers (they automatically activate `venv` and
 | Launcher | Purpose |
 | :--- | :--- |
 | `run_cross_play.bat` | Interactive Pygame viewer: pit `FSM`, `Dummy`, `Human`, or `PPO` agents against each other |
+| `run_utc_pool.bat` | Interactive Pygame viewer: test `FSM` or `PPO` against the **7-profile UTC opponent motor/driver pool** |
+| `run_ppo_vs_fsm.bat` / `run_ppo_vs_dummy.bat` | UI inference-only viewer (`--equal-hw`, auto-picks `model_best.pt`) |
+| `train_ppo.bat` | Curriculum PPO trainer menu (headless, UI, `--fresh`, Self-Play, and `--utc-pool`) |
 | `run_mlflow_ui.bat` | Start local MLflow dashboard at `http://localhost:5000` |
-| `run_ppo_training.bat` | Train PPO (Stage 1) against `FSMAgent` or `RealDummyAgent` |
-| `run_ppo_self_play.bat` | Train PPO (Stage 2) via self-play against master/history checkpoints |
 
 Or run directly from a terminal:
 
@@ -67,8 +68,9 @@ $env:PYTHONPATH = "$PWD;$PWD\src\common"
 sumobot-sil-simulator/
 ├── src/
 │   ├── env/
-│   │   ├── config.py           # All global arena, physics, robot, motor, driver, battery & sensor defaults
-│   │   ├── robot.py            # SumoRobot electro-mechanical & traction dynamics
+│   │   ├── config.py             # All global arena, physics, robot, motor, driver, battery & sensor defaults
+│   │   ├── opponent_profiles.py  # 7 realistic UTC opponent motor/driver/battery hardware profiles
+│   │   ├── robot.py              # SumoRobot electro-mechanical & traction dynamics
 │   │   ├── sumo_env.py         # Arena rules, 12 UTC start scenarios, collisions, wedge/scoop & raycasting
 │   │   ├── collisions.py       # SAT OBB collision, contact points & 2D ray-segment intersection
 │   │   └── renderer.py         # Pygame 2D arena, Shikiri lines, offset ToF cones & live hardware telemetry
@@ -194,6 +196,9 @@ Configure inside `MotorConfig`, `DriverConfig`, and `BatteryConfig` in **`src/en
   - `undervoltage_lockout_v` (`6.0 V`), `overvoltage_lockout_v` (`27.0 V`), `peak_current_a` (`43.0 A`), `bridge_resistance_ohm` (`0.016 Ω`), `pwm_resolution` (`255`)
 - **`BatteryConfig` (default: 3S LiPo 1500mAh 45C):**
   - `nominal_voltage` (`12.2 V` typical match charge; test `12.6 V` fresh or `11.1 V` low), `r_internal_ohm` (`0.05 Ω` voltage sag), `max_discharge_a` (`45.0 A`)
+- **UTC Opponent Hardware Pool (`src/env/opponent_profiles.py`):**
+  - Includes 7 realistic UTC competition builds (`my_5840_worm`, `utc_32gp_bts`, `utc_32gp_l298n`, `utc_jgy370_worm`, `utc_jgb37_24v`, `utc_36gp_planetary`, `utc_speeder_330rpm`) modeling worm vs planetary/spur gearboxes, BTS7960 vs L298N driver thermal foldback, and 3S LiPo/Li-ion vs 6S 24V batteries.
+  - Pass `--p2-profile utc_pool` (or a specific profile ID) to `cross_play.py` / `match_analyzer.py`, or `--utc-pool` to `src/agents/PPO/trainer.py`.
 
 ---
 

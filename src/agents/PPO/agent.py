@@ -53,7 +53,7 @@ def create_agent(input_features, hidden_dimensions):
 def get_distribution(action_params):
     mu_raw, raw_log_std = torch.chunk(action_params, 2, dim=-1)
     mu = torch.tanh(mu_raw)
-    log_std = torch.clamp(raw_log_std, -2.0, 0.3)
+    log_std = torch.clamp(raw_log_std, -2.5, 0.3)
     sigma = torch.exp(log_std)
     return distributions.Normal(mu, sigma)
 

@@ -1,6 +1,7 @@
 import argparse
 import io
 import json
+import math
 import os
 import random
 import shutil
@@ -36,6 +37,11 @@ from src.agents.dummy_agent import DummyAgent
 from src.agents.real_dummy_agent import RealDummyAgent
 from src.common.mlflow_utils import MLflowManager
 from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
+from src.env.opponent_profiles import (
+    UTC_PROFILE_ORDER,
+    get_opponent_profile,
+    sample_utc_opponent_profile,
+)
 
 
 DEFAULT_CFG = {
@@ -45,7 +51,7 @@ DEFAULT_CFG = {
     "ppo_epochs": 8,
     "batch_size": 256,
     "eps_clip": 0.2,
-    "entropy_coef": 0.005,
+    "entropy_coef": 0.001,
     "value_coef": 0.5,
     "target_kl": 0.03,
     "update_every_steps": 2048,
@@ -66,17 +72,19 @@ CURRICULUM_STAGES = {
     },
     1: {
         "name": "Stage1_DummyEasy",
-        "desc": "DummyAgent 50% công lực — học đuổi bám & chống phản công nhẹ",
+        "desc": "DummyAgent hạng nhẹ (0.85kg, 50% ga) — học đuổi bám, chống phản công & giữ nhiệt",
         "min_eps": 60,
         "promote_wr": 0.75,
         "domain_rand": False,
+        "opp_mass": 0.85,
     },
     2: {
         "name": "Stage2_DummyFull",
-        "desc": "DummyAgent 80-100% + Domain Randomization",
+        "desc": "DummyAgent đồng cân (65-100% ga) + Domain Randomization",
         "min_eps": 80,
         "promote_wr": 0.65,
         "domain_rand": True,
+        "opp_mass": None,
     },
     3: {
         "name": "Stage3_MixedFSM",
@@ -94,7 +102,7 @@ def sample_opponent_for_stage(stage: int):
     if stage == 1:
         return DummyAgent(power_scale=0.50), "Dummy(50%)"
     if stage == 2:
-        p = random.uniform(0.80, 1.00)
+        p = random.uniform(0.65, 1.00)
         return DummyAgent(power_scale=p), f"Dummy({int(round(p*100))}%)"
     # Stage 3: Pool đa dạng chống overfitting
     roll = random.random()
@@ -102,7 +110,7 @@ def sample_opponent_for_stage(stage: int):
         return FSMAgent(), "FSM"
     if roll < 0.85:
         return DummyAgent(power_scale=1.0), "Dummy(100%)"
-    return DummyAgent(power_scale=0.75), "Dummy(75%)"
+    return DummyAgent(power_scale=0.55), "Dummy(55%)"
 
 
 def parse_args():
@@ -111,10 +119,15 @@ def parse_args():
     parser.add_argument("--max-steps", type=int, default=DEFAULT_CFG["max_steps"], help="Max steps per episode (120Hz)")
     parser.add_argument("--update-steps", type=int, default=DEFAULT_CFG["update_every_steps"], help="Rollout steps per PPO update")
     parser.add_argument("--lr", type=float, default=DEFAULT_CFG["lr"], help="Learning rate")
+    parser.add_argument("--entropy-coef", type=float, default=DEFAULT_CFG["entropy_coef"], help="Entropy bonus coefficient")
+    parser.add_argument("--max-std", type=float, default=0.33, help="Upper cap on action std at Stage >= 2 (default 0.33)")
     parser.add_argument("--render", action="store_true", help="Enable live Pygame rendering (slower)")
     parser.add_argument("--fresh", action="store_true", help="Ignore existing checkpoints and train from scratch")
+    parser.add_argument("--init-from", type=str, default="", help="Load initial model weights from a specific .pt file")
     parser.add_argument("--stage", type=int, default=None, choices=[0, 1, 2, 3], help="Start directly at curriculum stage N")
+    parser.add_argument("--lock-stage", action="store_true", help="Stay at the selected stage without auto-promoting")
     parser.add_argument("--equal-hw", action="store_true", help="Use identical ROBOT_1_STATS for both robots in all stages")
+    parser.add_argument("--utc-pool", action="store_true", help="Sample diverse UTC opponent motor/driver/battery hardware in Stage 3")
     parser.add_argument("--no-mlflow", action="store_true", help="Disable MLflow logging for fast smoke runs")
     parser.add_argument("--model-dir", type=str, default=DEFAULT_CFG["model_dir"], help="Directory for saving checkpoints")
     return parser.parse_args()
@@ -127,6 +140,92 @@ def _atomic_save(obj, path: str):
         os.replace(tmp, path)
 
 
+def evaluate_stage_deterministic(
+    rollout_model,
+    stage: int,
+    equal_hw: bool,
+    max_steps: int,
+    rounds: int = 12,
+    utc_pool: bool = False,
+):
+    """Đánh giá thực lực thật (deterministic tanh(mu), std=0) trên đủ 12 góc đặt chuẩn UTC."""
+    eval_env = SumoEnv(render_mode=False, domain_randomization=False)
+    eval_env.scenario_index = 0
+    wins, losses, draws = 0, 0, 0
+    fsm_wins, fsm_total = 0, 0
+    total_rew = 0.0
+
+    for r in range(rounds):
+        if stage == 3:
+            # Cố định tỷ lệ đối thủ trong Eval Stage 3 (6 FSM + 4 Dummy 100% + 2 Dummy 55%) để so sánh công bằng tuyệt đối
+            if r % 2 == 0:
+                opp_agent, is_fsm = FSMAgent(), True
+            elif r % 6 == 1:
+                opp_agent, is_fsm = DummyAgent(power_scale=0.55), False
+            else:
+                opp_agent, is_fsm = DummyAgent(power_scale=1.00), False
+        elif stage == 2:
+            opp_agent, is_fsm = DummyAgent(power_scale=0.85 if r % 2 == 0 else 1.00), False
+        else:
+            opp_agent, _ = sample_opponent_for_stage(stage)
+            is_fsm = False
+
+        eval_env.reset(randPositions=False)
+        if utc_pool and stage >= 3:
+            prof_name = UTC_PROFILE_ORDER[r % len(UTC_PROFILE_ORDER)]
+            base_stats2 = get_opponent_profile(prof_name)
+        else:
+            base_stats2 = ROBOT_1_STATS if (equal_hw or stage < 3) else ROBOT_2_STATS
+        opp_mass = CURRICULUM_STAGES[stage].get("opp_mass")
+        if opp_mass is not None:
+            stats2 = dict(base_stats2)
+            stats2["mass"] = opp_mass
+        else:
+            stats2 = base_stats2
+        apply_robot_stats(eval_env, ROBOT_1_STATS, stats2)
+        obs = eval_env._get_all_state_vecs()
+        if hasattr(opp_agent, "reset"):
+            opp_agent.reset()
+
+        if is_fsm:
+            fsm_total += 1
+        ep_rew = 0.0
+        for step in range(1, max_steps + 1):
+            with torch.no_grad():
+                s_t = torch.as_tensor(obs[0], dtype=torch.float32).unsqueeze(0)
+                a_p, _ = rollout_model(s_t)
+                mu, _ = torch.chunk(a_p, 2, dim=-1)
+                act1 = torch.tanh(mu).numpy()[0]
+            act2 = opp_agent.select_action(obs[1])
+            obs, _, env_done, info = eval_env.step(act1, act2)
+            done = env_done or (step >= max_steps)
+            if done and not env_done:
+                info["winner"] = 0
+            ep_rew += get_reward(None, info, done, obs[0], info.get("is_collision", False), max_steps=float(max_steps))
+            if done:
+                w = info.get("winner", 0)
+                if w == 1:
+                    wins += 1
+                    if is_fsm:
+                        fsm_wins += 1
+                elif w == 2:
+                    losses += 1
+                else:
+                    draws += 1
+                break
+        total_rew += ep_rew
+
+    return {
+        "wr": wins / max(1, rounds),
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "fsm_wins": fsm_wins,
+        "fsm_total": fsm_total,
+        "avg_rew": total_rew / max(1, rounds),
+    }
+
+
 def train(args=None):
     if args is None:
         args = parse_args()
@@ -137,10 +236,14 @@ def train(args=None):
         "max_steps": args.max_steps,
         "update_every_steps": args.update_steps,
         "lr": args.lr,
+        "entropy_coef": args.entropy_coef,
+        "max_std": max(0.09, min(1.0, float(args.max_std))),
         "render": args.render,
         "model_dir": args.model_dir,
         "equal_hw": args.equal_hw,
+        "utc_pool": args.utc_pool,
     })
+    max_log_std_s2 = math.log(cfg["max_std"])
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     os.makedirs(cfg["model_dir"], exist_ok=True)
@@ -164,7 +267,10 @@ def train(args=None):
     stage = 0 if args.stage is None else args.stage
     curriculum_meta_path = os.path.join(cfg["model_dir"], "curriculum_state.json")
 
-    if not args.fresh:
+    if args.init_from and os.path.exists(args.init_from):
+        model.load_state_dict(torch.load(args.init_from, map_location=device, weights_only=True))
+        print(f"[INFO] Da nap trong so khoi tao tu --init-from: {args.init_from}")
+    elif not args.fresh:
         checkpoint_candidates = [
             os.path.join(cfg["model_dir"], "model_final_interrupt.pt"),
             os.path.join(cfg["model_dir"], "model_best.pt"),
@@ -207,6 +313,11 @@ def train(args=None):
     else:
         print("[INFO] Che do --fresh: train moi hoan toan tu dau.")
 
+    # Giữ trần độ nhiễu std hợp lý ở Stage >= 2 để tay lái 120Hz không rung lệch trục
+    if stage >= 2:
+        with torch.no_grad():
+            model.log_std.clamp_(max=max_log_std_s2)
+
     rollout_model.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
     env = SumoEnv(render_mode=cfg["render"], domain_randomization=CURRICULUM_STAGES[stage]["domain_rand"])
 
@@ -214,7 +325,22 @@ def train(args=None):
     reward_history = deque(maxlen=50)
     stage_eps = 0
     best_stage_seen = stage
-    best_avg_rew = float("-inf")
+    best_eval_score = float("-inf")
+    last_eval_wr = 0.0
+
+    # Nếu khởi tạo từ checkpoint sẵn có (--init-from), đo mốc baseline @Ep00000 để không ghi đè model_best.pt bởi bản kém hơn
+    if args.init_from and os.path.exists(args.init_from):
+        ev0 = evaluate_stage_deterministic(
+            rollout_model, stage, cfg["equal_hw"], cfg["max_steps"], rounds=12, utc_pool=cfg["utc_pool"]
+        )
+        best_eval_score = ev0["wr"] * 100.0 + ev0["avg_rew"]
+        last_eval_wr = ev0["wr"]
+        fsm_str0 = f" | vsFSM={ev0['fsm_wins']}/{ev0['fsm_total']}" if ev0["fsm_total"] > 0 else ""
+        print(
+            f"[BASELINE S{stage} @Ep00000] Det-WR={ev0['wr']:.1%} "
+            f"({ev0['wins']}W-{ev0['losses']}L-{ev0['draws']}D){fsm_str0} | EvalRew={ev0['avg_rew']:+.1f} "
+            f"(max_std={cfg['max_std']:.2f}, lr={cfg['lr']:.1e})"
+        )
 
     buffer_steps = 0
     total_steps = 0
@@ -233,7 +359,17 @@ def train(args=None):
             opp_agent, opp_label = sample_opponent_for_stage(stage)
 
             env.reset(randPositions=True)
-            stats2 = ROBOT_1_STATS if (cfg["equal_hw"] or stage < 3) else ROBOT_2_STATS
+            if cfg["utc_pool"] and stage >= 3:
+                base_stats2 = sample_utc_opponent_profile()
+                opp_label = f"{opp_label[:5]}/{base_stats2['short_label'][:6]}"
+            else:
+                base_stats2 = ROBOT_1_STATS if (cfg["equal_hw"] or stage < 3) else ROBOT_2_STATS
+            opp_mass = CURRICULUM_STAGES[stage].get("opp_mass")
+            if opp_mass is not None:
+                stats2 = dict(base_stats2)
+                stats2["mass"] = opp_mass
+            else:
+                stats2 = base_stats2
             apply_robot_stats(env, ROBOT_1_STATS, stats2)
             state_vecs = env._get_all_state_vecs()
             env.last_state_vecs = state_vecs
@@ -331,7 +467,7 @@ def train(args=None):
             if ep == 1 or ep % 5 == 0 or winner == 1:
                 elapsed = max(1e-3, time.time() - t_start)
                 sps = total_steps / elapsed
-                sigma_now = torch.exp(torch.clamp(model.log_std.detach(), -2.0, 0.3)).mean().item()
+                sigma_now = torch.exp(torch.clamp(model.log_std.detach(), -2.5, 0.3)).mean().item()
                 print(
                     f"Ep {ep:05d} [S{stage}:{opp_label:10s}] | {status} | Steps:{ep_steps:4d} | "
                     f"Rew:{ep_rew:6.1f} | WR(50):{wr_50:5.1%} | AvgRew:{avg_rew_50:6.1f} | "
@@ -352,17 +488,13 @@ def train(args=None):
                 _atomic_save(model.state_dict(), temp_model_path)
                 _atomic_save(optimizer.state_dict(), temp_opt_path)
                 with open(curriculum_meta_path, "w", encoding="utf-8") as f:
-                    json.dump({"stage": stage, "episode": ep, "wr_50": wr_50, "avg_rew_50": avg_rew_50}, f, indent=2)
-
-            if len(reward_history) >= 20:
-                is_new_best = (stage > best_stage_seen) or (stage == best_stage_seen and avg_rew_50 > best_avg_rew)
-                if is_new_best:
-                    best_stage_seen = stage
-                    best_avg_rew = avg_rew_50
-                    best_path = os.path.join(cfg["model_dir"], "model_best.pt")
-                    _atomic_save(model.state_dict(), best_path)
-                    if mlflow_mgr is not None:
-                        mlflow_mgr.log_model_if_best(ep, avg_rew_50 + stage * 100.0, best_path)
+                    json.dump({
+                        "stage": stage,
+                        "episode": ep,
+                        "wr_50": wr_50,
+                        "eval_wr": last_eval_wr,
+                        "avg_rew_50": avg_rew_50,
+                    }, f, indent=2)
 
             if ep % 500 == 0:
                 ckpt_path = os.path.join(cfg["model_dir"], f"model_ep{ep}.pt")
@@ -390,6 +522,10 @@ def train(args=None):
                     value_coef=cfg["value_coef"],
                     target_kl=cfg["target_kl"],
                 )
+                # Ở Stage >= 2, giữ trần std <= max_std để tránh rung tay lái 120Hz làm lệch góc đâm
+                if stage >= 2:
+                    with torch.no_grad():
+                        model.log_std.clamp_(max=max_log_std_s2)
                 # Đồng bộ trọng số mới về CPU rollout actor
                 rollout_model.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
                 update_count += 1
@@ -411,9 +547,58 @@ def train(args=None):
                         "clip_frac": last_metrics["clip_frac"],
                     })
 
-            # --- Tự động lên cấp Curriculum ---
+            # --- Đánh giá Deterministic (std=0, đủ 12 góc UTC) mỗi 40 tập & Tự động lên cấp ---
             st_cfg = CURRICULUM_STAGES[stage]
-            if stage < 3 and stage_eps >= st_cfg["min_eps"] and len(win_history) == 50 and wr_50 >= st_cfg["promote_wr"]:
+            if stage_eps > 0 and stage_eps % 40 == 0:
+                ev = evaluate_stage_deterministic(
+                    rollout_model, stage, cfg["equal_hw"], cfg["max_steps"], rounds=12, utc_pool=cfg["utc_pool"]
+                )
+                last_eval_wr = ev["wr"]
+                fsm_str = f" | vsFSM={ev['fsm_wins']}/{ev['fsm_total']}" if ev["fsm_total"] > 0 else ""
+                print(
+                    f"[EVAL S{stage} @Ep{ep:05d}] Det-WR={ev['wr']:.1%} "
+                    f"({ev['wins']}W-{ev['losses']}L-{ev['draws']}D){fsm_str} | EvalRew={ev['avg_rew']:+.1f}"
+                )
+                if mlflow_mgr is not None:
+                    mlflow_mgr.log_metrics(ep, {
+                        "eval_win_rate": ev["wr"],
+                        "eval_avg_reward": ev["avg_rew"],
+                    })
+
+                eval_score = ev["wr"] * 100.0 + ev["avg_rew"]
+                is_new_best = (stage > best_stage_seen) or (stage == best_stage_seen and eval_score > best_eval_score)
+                if is_new_best:
+                    best_stage_seen = stage
+                    best_eval_score = eval_score
+                    best_path = os.path.join(cfg["model_dir"], "model_best.pt")
+                    _atomic_save(model.state_dict(), best_path)
+                    print(f"[BEST] Cap nhat model_best.pt (S{stage}: Det-WR={ev['wr']:.1%}, EvalRew={ev['avg_rew']:+.1f})")
+                    if mlflow_mgr is not None:
+                        mlflow_mgr.log_model_if_best(ep, eval_score + stage * 200.0, best_path)
+
+                if (not args.lock_stage) and stage < 3 and stage_eps >= st_cfg["min_eps"] and ev["wr"] >= st_cfg["promote_wr"]:
+                    stage_ckpt = os.path.join(cfg["model_dir"], f"model_stage{stage}_master.pt")
+                    _atomic_save(model.state_dict(), stage_ckpt)
+                    print(
+                        f"\n>>> [CURRICULUM PROMOTE] Vuot qua {st_cfg['name']} (Det-WR={ev['wr']:.1%})! "
+                        f"Da luu {stage_ckpt}"
+                    )
+                    stage += 1
+                    stage_eps = 0
+                    win_history.clear()
+                    reward_history.clear()
+                    best_stage_seen = stage
+                    best_eval_score = float("-inf")
+                    last_eval_wr = 0.0
+                    if stage >= 2:
+                        with torch.no_grad():
+                            model.log_std.clamp_(max=max_log_std_s2)
+                        rollout_model.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
+                    _atomic_save(model.state_dict(), os.path.join(cfg["model_dir"], "model_best.pt"))
+                    print(f">>> Chuyen sang Stage {stage}: {CURRICULUM_STAGES[stage]['name']} — {CURRICULUM_STAGES[stage]['desc']}\n")
+
+            # Cho phép lên cấp sớm nếu ngay cả bản có nhiễu WR(50) cũng đã vượt ngưỡng
+            elif (not args.lock_stage) and stage < 3 and stage_eps >= st_cfg["min_eps"] and len(win_history) == 50 and wr_50 >= st_cfg["promote_wr"]:
                 stage_ckpt = os.path.join(cfg["model_dir"], f"model_stage{stage}_master.pt")
                 _atomic_save(model.state_dict(), stage_ckpt)
                 print(
@@ -425,9 +610,24 @@ def train(args=None):
                 win_history.clear()
                 reward_history.clear()
                 best_stage_seen = stage
-                best_avg_rew = float("-inf")
+                best_eval_score = float("-inf")
+                last_eval_wr = 0.0
+                if stage >= 2:
+                    with torch.no_grad():
+                        model.log_std.clamp_(max=max_log_std_s2)
+                    rollout_model.load_state_dict({k: v.detach().cpu() for k, v in model.state_dict().items()})
                 _atomic_save(model.state_dict(), os.path.join(cfg["model_dir"], "model_best.pt"))
                 print(f">>> Chuyen sang Stage {stage}: {CURRICULUM_STAGES[stage]['name']} — {CURRICULUM_STAGES[stage]['desc']}\n")
+
+            # --- Hỗ trợ dừng an toàn từ xa qua file cờ STOP_TRAIN ---
+            stop_flag = os.path.join(cfg["model_dir"], "STOP_TRAIN")
+            if os.path.exists(stop_flag):
+                try:
+                    os.remove(stop_flag)
+                except OSError:
+                    pass
+                print("\n[!] Phat hien co STOP_TRAIN — dang dung an toan va luu checkpoint...")
+                raise KeyboardInterrupt
 
     except KeyboardInterrupt:
         print("\n[!] Nhan lenh ngat tu ban phim. Dang luu trang thai va don dep...")

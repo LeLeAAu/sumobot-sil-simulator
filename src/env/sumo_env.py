@@ -264,10 +264,14 @@ class SumoEnv:
                 self.robot1.static_lock_broken_ticks = max(self.robot1.static_lock_broken_ticks, break_ticks)
                 self.robot2.static_lock_broken_ticks = max(self.robot2.static_lock_broken_ticks, break_ticks)
 
-            # --- WORM GEAR BREAKAWAY STATIC LOCK (Vật lý thực tế từ trận V1) ---
-            # Khi xe worm-gear phanh đứng yên trên nền đen nhám, mặt đối mặt:
-            # - Địch đẩy lì (bánh xoay trít ở μ_k < μ_s) cực khó đẩy lùi -> địch bị ghìm kẹt và nóng motor/driver.
-            # - Ngược lại: đâm nhanh từ xa (phá khóa tĩnh), hớt gầm, chọc hông hoặc đẩy lên vạch trắng trơn sẽ phá được thế khóa!
+            # --- WORM GEAR STATIC LOCK (chỉ còn là cờ telemetry) ---
+            # Trước đây khối này nhân khối lượng biểu kiến của xe đang phanh lên 2.2x (hoặc 25x khi
+            # đối thủ đang trượt bánh) và dồn 100% positional correction về phía xe tấn công. Vì xe
+            # tấn công ở ga cao gần như luôn is_slipping, xe worm-gear đứng yên bị "hàn" vào sân:
+            # đẩy lì từ trạng thái tiếp xúc cho displacement = 0.00 cm, chỉ nhúc nhích khi đâm đủ
+            # nhanh (>= WORM_BREAKAWAY_SPEED_MPS) hoặc khi bánh chạm vạch trắng (hệ số < 0.92).
+            # Nay lực cản tự khóa được xử lý vật lý ở robot.py (phanh ma sát tĩnh μ_s tại duty=0),
+            # còn va chạm dùng đúng khối lượng thật nên xe phanh vẫn lì nhưng có thể bị đẩy dần.
             def _is_worm_locked(robot):
                 if not robot.motor_cfg.worm_gear:
                     return False
@@ -275,9 +279,9 @@ class SumoEnv:
                 r = abs(robot.last_v_target - robot.last_omega_target)
                 return l < MOTOR_DEADBAND and r < MOTOR_DEADBAND
 
-            def _apply_static_lock_mult(defender, attacker, dot_def, eff_m):
+            def _update_static_lock_flag(defender, dot_def):
                 v_def_mps = abs(defender.v) * (PHYSICS_HZ / M_TO_PX)
-                can_lock = (
+                defender.is_static_locked = (
                     _is_worm_locked(defender)
                     and abs(dot_def) > 0.80
                     and defender.static_lock_broken_ticks == 0
@@ -285,42 +289,39 @@ class SumoEnv:
                     and defender.surface_friction_scale >= 0.92
                     and v_def_mps < 0.08
                 )
-                if not can_lock:
-                    defender.is_static_locked = False
-                    return eff_m
-                defender.is_static_locked = True
-                attacker_weak = (
-                    attacker.is_slipping_L
-                    or attacker.is_slipping_R
-                    or getattr(attacker, "thermal_power_scale", 1.0) < 0.85
-                )
-                return eff_m * (25.0 if attacker_weak else 2.2)
 
-            eff_m1 = _apply_static_lock_mult(self.robot1, self.robot2, dot1_raw, eff_m1)
-            eff_m2 = _apply_static_lock_mult(self.robot2, self.robot1, dot2_raw, eff_m2)
+            _update_static_lock_flag(self.robot1, dot1_raw)
+            _update_static_lock_flag(self.robot2, dot2_raw)
 
             # --- HIỆU ỨNG MẶT NÊM & CHUYỂN TẢI TRỌNG (WEDGE / SCOOP EFFECT) ---
             
             if speed_r1_attack + speed_r2_attack > -1.0:
                 throttle1 = self.robot1.last_v_target
                 throttle2 = self.robot2.last_v_target
+                v1_atk_mps = speed_r1_attack * (PHYSICS_HZ / M_TO_PX)
+                v2_atk_mps = speed_r2_attack * (PHYSICS_HZ / M_TO_PX)
 
-                # Độ cao mũi hiệu dụng (mm): khoảng hở lưỡi + ảnh hưởng pitch + góc dốc lưỡi
-                h1_eff = (getattr(self.robot1.motor_cfg, "wedge_clearance_mm", 2.0) +
+                # Độ cao mũi hiệu dụng (mm) tính theo trạng thái vật lý thật:
+                # khoảng hở lưỡi (ép sát sàn tối thiểu 0mm khi chúi mũi pitch<0) + nâng mũi khi pitch>0 + góc dốc lưỡi
+                c1 = getattr(self.robot1.motor_cfg, "wedge_clearance_mm", 2.0)
+                c2 = getattr(self.robot2.motor_cfg, "wedge_clearance_mm", 2.0)
+                h1_eff = (max(0.0, c1 + min(0.0, self.robot1.pitch) * 0.35) +
                           max(0.0, self.robot1.pitch) * 0.6 +
                           getattr(self.robot1.motor_cfg, "wedge_angle_deg", 45.0) * 0.05)
-                h2_eff = (getattr(self.robot2.motor_cfg, "wedge_clearance_mm", 2.0) +
+                h2_eff = (max(0.0, c2 + min(0.0, self.robot2.pitch) * 0.35) +
                           max(0.0, self.robot2.pitch) * 0.6 +
                           getattr(self.robot2.motor_cfg, "wedge_angle_deg", 45.0) * 0.05)
 
-                # Trường hợp 1: Hớt gầm chủ động (phanh/lùi chúi mũi vs địch lao tới)
-                # Trường hợp 2: Cả 2 cùng ủi nhưng 1 bên có lưỡi thấp/sắc hơn rõ rệt (chênh > 2.0mm, tránh khóa chui gầm ảo khi 2 xe ngang lưỡi)
+                # Trường hợp 1: Hớt gầm chủ động thực tế — xe hớt PHẢI đang chúi mũi vật lý (pitch < -2°)
+                # đón xe địch đang bốc đầu lao tới (pitch > +1.5°, v > 0.25 m/s).
+                # (Không đọc trực tiếp throttle<0 để chặn exploit nháy lùi 1 frame 8.3ms!)
+                # Trường hợp 2: Chênh lệch độ cao mũi hiệu dụng > 2.0mm khi đang ép tới
                 r2_scoops_r1 = (
-                    (throttle2 < 0.0 and throttle1 > 0.5 and dot2_raw > 0.8) or
+                    (self.robot2.pitch < -2.0 and self.robot1.pitch > 1.5 and v1_atk_mps > 0.25 and dot2_raw > 0.85) or
                     (dot2_raw > 0.75 and (h1_eff - h2_eff) > 2.0 and (throttle2 > 0.2 or speed_r2_attack > 0.2))
                 )
                 r1_scoops_r2 = (
-                    (throttle1 < 0.0 and throttle2 > 0.5 and dot1_raw > 0.8) or
+                    (self.robot1.pitch < -2.0 and self.robot2.pitch > 1.5 and v2_atk_mps > 0.25 and dot1_raw > 0.85) or
                     (dot1_raw > 0.75 and (h2_eff - h1_eff) > 2.0 and (throttle1 > 0.2 or speed_r1_attack > 0.2))
                 )
 
@@ -330,13 +331,13 @@ class SumoEnv:
                     self.robot1.normal_load_scale = 0.60
                     self.robot2.normal_load_scale = 1.20
                     self.robot2.is_lifting_opponent = True
-                    # Mũi xe bị nâng tối đa xấp xỉ góc nêm đối thủ (~18°–26°), không cộng vô hạn gây lật ảo
+                    # Mũi xe bị nâng mượt theo góc nêm đối thủ (~18°–26°), không bật tức thời trong 1 tick
                     w2_angle = getattr(self.robot2.motor_cfg, "wedge_angle_deg", 30.0)
                     target_pitch = min(28.0, max(16.0, w2_angle * 0.75))
                     if dot1_raw < -0.3:
-                        self.robot1.pitch += (-target_pitch - self.robot1.pitch) * 0.30
+                        self.robot1.pitch += (-target_pitch - self.robot1.pitch) * 0.18
                     else:
-                        self.robot1.pitch += (target_pitch - self.robot1.pitch) * 0.30
+                        self.robot1.pitch += (target_pitch - self.robot1.pitch) * 0.18
                 elif r1_scoops_r2 and not r2_scoops_r1:
                     eff_m2 *= 0.55
                     self.robot2.normal_load_scale = 0.60
@@ -345,9 +346,9 @@ class SumoEnv:
                     w1_angle = getattr(self.robot1.motor_cfg, "wedge_angle_deg", 30.0)
                     target_pitch = min(28.0, max(16.0, w1_angle * 0.75))
                     if dot2_raw < -0.3:
-                        self.robot2.pitch += (-target_pitch - self.robot2.pitch) * 0.30
+                        self.robot2.pitch += (-target_pitch - self.robot2.pitch) * 0.18
                     else:
-                        self.robot2.pitch += (target_pitch - self.robot2.pitch) * 0.30
+                        self.robot2.pitch += (target_pitch - self.robot2.pitch) * 0.18
             total_eff = eff_m1 + eff_m2
 
             # --- DYNAMICS (ANGULAR IMPULSE) ---
@@ -358,21 +359,10 @@ class SumoEnv:
             r1 = contact_p - np.array([self.robot1.x, self.robot1.y])
             r2 = contact_p - np.array([self.robot2.x, self.robot2.y])
 
-            # Positional correction (chống trôi lùi ảo SAT overlap khi một xe đang giữ khóa ma sát tĩnh [LOCK])
+            # Positional correction: luôn chia theo khối lượng biểu kiến thật (không ghim cứng 1 bên)
             push = axis * (overlap + 0.01)
-            r1_anchored = self.robot1.is_static_locked and not self.robot2.is_static_locked and (
-                self.robot2.is_slipping_L or self.robot2.is_slipping_R or getattr(self.robot2, "thermal_power_scale", 1.0) < 0.85
-            )
-            r2_anchored = self.robot2.is_static_locked and not self.robot1.is_static_locked and (
-                self.robot1.is_slipping_L or self.robot1.is_slipping_R or getattr(self.robot1, "thermal_power_scale", 1.0) < 0.85
-            )
-            if r2_anchored:
-                sep_r1, sep_r2 = 1.0, 0.0
-            elif r1_anchored:
-                sep_r1, sep_r2 = 0.0, 1.0
-            else:
-                sep_r1 = eff_m2 / total_eff
-                sep_r2 = eff_m1 / total_eff
+            sep_r1 = eff_m2 / total_eff
+            sep_r2 = eff_m1 / total_eff
 
             self.robot1.x -= push[0] * sep_r1
             self.robot1.y -= push[1] * sep_r1
