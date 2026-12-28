@@ -43,15 +43,12 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
 ### 2. Run the Simulator
 
-Use the provided Windows batch launchers (they automatically activate `venv` and set `PYTHONPATH`):
+Use the unified desktop **Control Center UI** (bilingual **Vietnamese / English**, replaces all legacy `.bat` scripts):
 
 | Launcher | Purpose |
 | :--- | :--- |
-| `run_cross_play.bat` | Interactive Pygame viewer: pit `FSM`, `Dummy`, `Human`, or `PPO` agents against each other |
-| `run_utc_pool.bat` | Interactive Pygame viewer: test `FSM` or `PPO` against the **7-profile UTC opponent motor/driver pool** |
-| `run_ppo_vs_fsm.bat` / `run_ppo_vs_dummy.bat` | UI inference-only viewer (`--equal-hw`, auto-picks `model_best.pt`) |
-| `train_ppo.bat` | Curriculum PPO trainer menu (headless, UI, `--fresh`, Self-Play, and `--utc-pool`) |
-| `run_mlflow_ui.bat` | Start local MLflow dashboard at `http://localhost:5000` |
+| `START_SIMULATOR.bat` | Opens the unified **Control Center UI** (`src/common/launcher_ui.py`) for 1-click Arena presets, custom P1/P2 + 7 UTC motor profiles, SAC/PPO training with Safe Stop (`STOP_TRAIN`), Match Analyzer, and MLflow Dashboard |
+| `START_SIMULATOR.bat --lang en` | Opens the Control Center directly in **English** (or toggle VI/EN live via the top-right button) |
 
 Or run directly from a terminal:
 
@@ -77,11 +74,14 @@ sumobot-sil-simulator/
 │   ├── agents/
 │   │   ├── FSM_Agent/
 │   │   │   └── fsm_agent.py    # 1-to-1 Python SIL port of Non-magnetic-Sumobot-V2 C++ firmware
-│   │   ├── PPO/                # Actor-Critic PPO agent, reward shaping, Stage 1 & Self-Play trainers
+│   │   ├── PPO/                # Actor-Critic PPO agent, reward shaping, Curriculum & Self-Play trainers
+│   │   ├── SAC/                # Multi-Scale Frame-Stacked SAC (0 extra GPIO), BC pretrainer & UTC Pool trainer
 │   │   ├── dummy_agent.py      # Baseline competitive opponent (SEARCH / LOCK / STRIKE / EDGE_AVOID)
 │   │   └── real_dummy_agent.py # Stationary target for basic locomotion tests
 │   ├── common/
+│   │   ├── launcher_ui.py      # Unified bilingual (VI/EN) Tkinter Control Center UI
 │   │   ├── cross_play.py       # Main interactive match runner & per-robot hardware presets
+│   │   ├── match_analyzer.py   # Headless telemetry & PNG replay plotter
 │   │   ├── elo_tournament.py   # Round-robin ELO tournament evaluator for PPO checkpoints
 │   │   ├── tournament_plots.py # Matplotlib ELO charts
 │   │   └── mlflow_utils.py     # MLflow experiment/metric/artifact logger

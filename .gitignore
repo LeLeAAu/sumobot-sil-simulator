@@ -158,13 +158,17 @@ query_targets.json
 # Analysis & Simulation Outputs
 results/
 
-# Training Temporary Checkpoints & Optimizer States
-# (Giữ lại model_best.pt, model_stage*_master.pt, ppo_master.pt và models/favourite/ nếu muốn commit)
+# Training Temporary Checkpoints, Buffers & Optimizer States
+# (Giữ lại model_best.pt, model_bc.pt, model_stage*_master.pt, ppo_master.pt và models/favourite/ nếu muốn commit)
 models/checkpoints/**/*.tmp
+models/checkpoints/**/*.pt.tmp
 models/checkpoints/**/optimizer_*.pt
 models/checkpoints/**/model_temp.pt
 models/checkpoints/**/model_final_interrupt.pt
+models/checkpoints/**/*_interrupt.pt
 models/checkpoints/**/model_ep*.pt
+models/checkpoints/**/replay_buffer*
+models/checkpoints/**/*.npz
 models/checkpoints/**/curriculum_state.json
 models/checkpoints/**/history/
 models/checkpoints/**/backups/

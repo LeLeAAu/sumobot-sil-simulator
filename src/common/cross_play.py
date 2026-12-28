@@ -16,6 +16,8 @@ import torch
 
 from src.agents.PPO.rewards import get_reward
 from src.agents.PPO.agent import create_agent as create_ppo_agent
+from src.agents.SAC.agent import GaussianActor as SACGaussianActor
+from src.agents.SAC.frame_stack import MultiScaleFrameStack, DEFAULT_STACK_OFFSETS
 from src.env.sumo_env import SumoEnv
 from src.env.config import OBS_SIZE, ROBOT_SIZE_PX, STEPS_PER_AI, MotorConfig, DriverConfig, BatteryConfig
 from src.env.opponent_profiles import (
@@ -172,26 +174,79 @@ def find_latest_ppo_model():
     return candidates[0]
 
 
+def find_latest_sac_model():
+    """Tự động tìm checkpoint SAC tốt nhất (ưu tiên model_best.pt -> model_bc.pt -> file mới nhất)."""
+    for p in [
+        "models/checkpoints/SAC/model_best.pt",
+        "models/checkpoints/SAC/model_bc.pt",
+    ]:
+        if os.path.exists(p):
+            return p
+    candidates = glob.glob("models/checkpoints/SAC/model_*.pt")
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return candidates[0]
+
+
+class SACPolicyWrapper:
+    """Wrapper chạy deterministic SAC Actor kèm Multi-Scale Frame Stack cho cross_play.py."""
+
+    def __init__(self, ckpt: dict, device):
+        self.device = device
+        offsets = tuple(ckpt.get("stack_offsets", DEFAULT_STACK_OFFSETS))
+        obs_dim = int(ckpt.get("obs_dim", OBS_SIZE))
+        state_dim = int(ckpt.get("state_dim", (obs_dim + 2) * len(offsets)))
+        hidden_dim = int(ckpt.get("hidden_dim", 256))
+        self.stacker = MultiScaleFrameStack(obs_dim=obs_dim, act_dim=2, offsets=offsets)
+        self.actor = SACGaussianActor(state_dim=state_dim, action_dim=2, hidden_dim=hidden_dim).to(device)
+        self.actor.load_state_dict(ckpt["actor"])
+        self.actor.eval()
+        self._initialized = False
+        self._last_act = [0.0, 0.0]
+
+    def reset(self):
+        self._initialized = False
+        self._last_act = [0.0, 0.0]
+
+    def select_action(self, state_vec):
+        if not self._initialized:
+            stacked = self.stacker.reset(state_vec)
+            self._initialized = True
+        else:
+            stacked = self.stacker.push(state_vec, self._last_act)
+        with torch.no_grad():
+            s_t = torch.as_tensor(stacked, dtype=torch.float32, device=self.device).unsqueeze(0)
+            act = self.actor.deterministic_action(s_t).cpu().numpy().flatten()
+        self._last_act = act
+        return act
+
+
 def load_ai_model(path, arch, device):
     if path == "auto" and arch == "ppo":
         path = find_latest_ppo_model()
         if path:
             print(f"[INFO] Tu dong chon model PPO moi nhat: {path}")
+    elif path == "auto" and arch == "sac":
+        path = find_latest_sac_model()
+        if path:
+            print(f"[INFO] Tu dong chon model SAC tot nhat: {path}")
     if not path or not os.path.exists(path):
         print(f"Model not found: {path}")
         return None
 
     try:
-        sd = torch.load(path, map_location=device, weights_only=True)
-
         if arch == "ppo":
+            sd = torch.load(path, map_location=device, weights_only=True)
             model = create_ppo_agent(OBS_SIZE, 128).to(device)
             model.load_state_dict(sd)
+            model.eval()
+            return model
+        elif arch == "sac":
+            ckpt = torch.load(path, map_location=device, weights_only=False)
+            return SACPolicyWrapper(ckpt, device)
         else:
             return None
-
-        model.eval()
-        return model
     except Exception as e:
         print(f"Loading error {arch.upper()}: {e}")
         return None
@@ -222,6 +277,8 @@ def get_action(p_type, arch, state_vec, model):
         return model.select_action(state_vec)
 
     if p_type == "ai" and model:
+        if arch == "sac":
+            return model.select_action(state_vec)
         with torch.no_grad():
             if arch == "ppo":
                 obs_t = torch.FloatTensor(state_vec).to(DEVICE).unsqueeze(0)
@@ -281,8 +338,19 @@ def main():
     args = parse_args()
     p1_type, p1_arch = args.p1_type, args.p1_arch
     p2_type, p2_arch = args.p2_type, args.p2_arch
-    p1_model_path = find_latest_ppo_model() if (args.p1_model == "auto" and p1_arch == "ppo") else args.p1_model
-    p2_model_path = find_latest_ppo_model() if (args.p2_model == "auto" and p2_arch == "ppo") else args.p2_model
+    if args.p1_model == "auto" and p1_arch == "ppo":
+        p1_model_path = find_latest_ppo_model()
+    elif args.p1_model == "auto" and p1_arch == "sac":
+        p1_model_path = find_latest_sac_model()
+    else:
+        p1_model_path = args.p1_model
+
+    if args.p2_model == "auto" and p2_arch == "ppo":
+        p2_model_path = find_latest_ppo_model()
+    elif args.p2_model == "auto" and p2_arch == "sac":
+        p2_model_path = find_latest_sac_model()
+    else:
+        p2_model_path = args.p2_model
     max_steps = args.max_steps
 
     # 1. Khởi tạo môi trường chuẩn UTC (có random bụi sàn nhẹ) & MLflow (tùy chọn)
@@ -455,8 +523,16 @@ def main():
                 latest = find_latest_ppo_model()
                 if latest:
                     p1_model_path = latest
+            elif args.p1_model == "auto" and p1_arch == "sac":
+                latest = find_latest_sac_model()
+                if latest:
+                    p1_model_path = latest
             if args.p2_model == "auto" and p2_arch == "ppo":
                 latest = find_latest_ppo_model()
+                if latest:
+                    p2_model_path = latest
+            elif args.p2_model == "auto" and p2_arch == "sac":
+                latest = find_latest_sac_model()
                 if latest:
                     p2_model_path = latest
             if p1_type == "ai": m1 = load_ai_model(p1_model_path, p1_arch, DEVICE)

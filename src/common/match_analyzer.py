@@ -37,7 +37,7 @@ from src.env.sumo_env import SumoEnv
 from src.agents.FSM_Agent.fsm_agent import FSMAgent
 from src.agents.dummy_agent import DummyAgent
 from src.agents.real_dummy_agent import RealDummyAgent
-from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats
+from src.common.cross_play import ROBOT_1_STATS, ROBOT_2_STATS, apply_robot_stats, load_ai_model
 from src.env.opponent_profiles import (
     get_opponent_profile,
     list_opponent_profiles,
@@ -80,6 +80,14 @@ def _make_agent(kind: str, model_path: str = "", power_scale: float = 1.0):
     if kind == "ppo":
         path = model_path or "models/checkpoints/PPO/model_best.pt"
         return _PPOEvalWrapper(path)
+    if kind == "sac":
+        import torch
+        path = model_path or "auto"
+        wrapper = load_ai_model(path, "sac", torch.device("cpu"))
+        if wrapper is None:
+            raise FileNotFoundError(f"SAC checkpoint not found: {path}")
+        wrapper.current_state_name = "SAC_POLICY"
+        return wrapper
     raise ValueError(f"Unsupported agent type for analyzer: {kind}")
 
 
