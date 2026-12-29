@@ -112,6 +112,7 @@ I18N = {
         "log_done": "\n[DONE] '{title}' kết thúc với mã thoát {rc}.\n",
         "log_mlflow_on": "\n[MLFLOW] Đã bật MLflow UI tại http://localhost:5000\n",
         "bots": [
+            ("SAC League (model_best)", "ai", "sac", "models/checkpoints/SAC_League/model_best.pt"),
             ("SAC (model_best)", "ai", "sac", "auto"),
             ("PPO (model_best)", "ai", "ppo", "auto"),
             ("FSM (C++ Port)", "fsm", "fsm", ""),
@@ -125,15 +126,16 @@ I18N = {
             ("BOSS mặc định (ROBOT_2_STATS 30°)", "default_boss"),
         ],
         "presets": [
-            ("SAC vs FSM (Cùng xác CAD)", 0, 2, 0),
-            ("SAC vs PPO (Đại chiến AI)", 0, 1, 0),
-            ("SAC vs Pool 7 động cơ UTC", 0, 3, 1),
-            ("FSM vs Pool 7 động cơ UTC", 2, 3, 1),
-            ("PPO vs FSM (Cùng xác CAD)", 1, 2, 0),
-            ("FSM vs Dummy (Cùng xác CAD)", 2, 3, 0),
+            ("SAC League vs SAC (Vô địch mới vs cũ)", 0, 1, 0),
+            ("SAC League vs FSM (Cùng xác CAD)", 0, 3, 0),
+            ("SAC vs FSM (Cùng xác CAD)", 1, 3, 0),
+            ("SAC vs PPO (Đại chiến AI)", 1, 2, 0),
+            ("SAC vs Pool 7 động cơ UTC", 1, 4, 1),
+            ("FSM vs Pool 7 động cơ UTC", 3, 4, 1),
         ],
         "train_modes": [
-            ("sac_full", "SAC Trọn bộ: Phase 1 BC (clone FSM ~2p) → Phase 2 SAC trên Pool 7 động cơ UTC (Khuyên dùng)"),
+            ("sac_league", "SAC Self-Play League: AI vs Quá khứ (PFSP) + FSM + Tankers + Pool 7 động cơ UTC (Nâng cao)"),
+            ("sac_full", "SAC Trọn bộ: Phase 1 BC (clone FSM ~2p) → Phase 2 SAC trên Pool 7 động cơ UTC"),
             ("sac_bc", "SAC Phase 1: Chỉ chạy Behavior Cloning từ FSM (tạo model_bc.pt ~2 phút)"),
             ("sac_finetune", "SAC Phase 2: Tiếp tục Fine-Tune SAC từ model_best.pt / model_bc.pt trên Pool 7 động cơ UTC"),
             ("ppo_utc", "PPO Curriculum Stage 3: Fine-Tune PPO từ model_best.pt trên Pool 7 động cơ UTC"),
@@ -204,6 +206,7 @@ I18N = {
         "log_done": "\n[DONE] '{title}' exited with code {rc}.\n",
         "log_mlflow_on": "\n[MLFLOW] Started MLflow UI at http://localhost:5000\n",
         "bots": [
+            ("SAC League (model_best)", "ai", "sac", "models/checkpoints/SAC_League/model_best.pt"),
             ("SAC (model_best)", "ai", "sac", "auto"),
             ("PPO (model_best)", "ai", "ppo", "auto"),
             ("FSM (C++ Port)", "fsm", "fsm", ""),
@@ -217,15 +220,16 @@ I18N = {
             ("Default Boss (ROBOT_2_STATS 30°)", "default_boss"),
         ],
         "presets": [
-            ("SAC vs FSM (Equal CAD)", 0, 2, 0),
-            ("SAC vs PPO (AI Showdown)", 0, 1, 0),
-            ("SAC vs UTC 7-Motor Pool", 0, 3, 1),
-            ("FSM vs UTC 7-Motor Pool", 2, 3, 1),
-            ("PPO vs FSM (Equal CAD)", 1, 2, 0),
-            ("FSM vs Dummy (Equal CAD)", 2, 3, 0),
+            ("SAC League vs SAC (New vs Old)", 0, 1, 0),
+            ("SAC League vs FSM (Equal CAD)", 0, 3, 0),
+            ("SAC vs FSM (Equal CAD)", 1, 3, 0),
+            ("SAC vs PPO (AI Showdown)", 1, 2, 0),
+            ("SAC vs UTC 7-Motor Pool", 1, 4, 1),
+            ("FSM vs UTC 7-Motor Pool", 3, 4, 1),
         ],
         "train_modes": [
-            ("sac_full", "SAC Full Pipeline: Phase 1 BC (clone FSM ~2m) → Phase 2 SAC on UTC 7-Motor Pool (Recommended)"),
+            ("sac_league", "SAC Self-Play League: AI vs Past Snapshots (PFSP) + FSM + Tankers + UTC 7-Motor Pool (Advanced)"),
+            ("sac_full", "SAC Full Pipeline: Phase 1 BC (clone FSM ~2m) → Phase 2 SAC on UTC 7-Motor Pool"),
             ("sac_bc", "SAC Phase 1 Only: Behavior Cloning from FSM (creates model_bc.pt ~2 min)"),
             ("sac_finetune", "SAC Phase 2: Continue SAC Fine-Tuning from model_best.pt / model_bc.pt on UTC 7-Motor Pool"),
             ("ppo_utc", "PPO Stage 3: Fine-Tune PPO from model_best.pt on UTC 7-Motor Pool"),
@@ -547,9 +551,9 @@ class SumoLauncherApp:
         self.lbl_tip_human = ttk.Label(act_row, text="", style="Muted.TLabel")
         self.lbl_tip_human.pack(side=tk.LEFT, padx=8)
 
-        # Default combobox indices: SAC (0) vs FSM (2), EqualHW (0)
-        self._init_p1_idx = 0
-        self._init_p2_idx = 2
+        # Default combobox indices: SAC (1) vs FSM (3), EqualHW (0)
+        self._init_p1_idx = 1
+        self._init_p2_idx = 3
         self._init_hw_idx = 0
 
     # ------------------------------------------------------------------
@@ -845,9 +849,9 @@ class SumoLauncherApp:
         for item in self.ckpt_tree.get_children():
             self.ckpt_tree.delete(item)
         watch = [
+            "models/checkpoints/SAC_League/model_best.pt",
             "models/checkpoints/SAC/model_best.pt",
             "models/checkpoints/SAC/model_bc.pt",
-            "models/checkpoints/SAC/model_final_interrupt.pt",
             "models/checkpoints/PPO/model_best.pt",
             "models/checkpoints/PPO/model_stage2_master.pt",
             "models/checkpoints/PPO_SelfPlay/ppo_master.pt",
@@ -955,9 +959,11 @@ class SumoLauncherApp:
             "--max-steps", self.arena_steps_var.get().strip() or "3600",
         ]
         if p1_type == "ai":
-            cmd += ["--p1-model", self.p1_model_var.get().strip() or p1_def_m]
+            m1_val = self.p1_model_var.get().strip()
+            cmd += ["--p1-model", p1_def_m if (not m1_val or (m1_val == "auto" and p1_def_m != "auto")) else m1_val]
         if p2_type == "ai":
-            cmd += ["--p2-model", self.p2_model_var.get().strip() or p2_def_m]
+            m2_val = self.p2_model_var.get().strip()
+            cmd += ["--p2-model", p2_def_m if (not m2_val or (m2_val == "auto" and p2_def_m != "auto")) else m2_val]
 
         if hw_key == "equal_hw":
             cmd.append("--equal-hw")
@@ -981,6 +987,19 @@ class SumoLauncherApp:
 
         sac_best = os.path.join(REPO_ROOT, "models", "checkpoints", "SAC", "model_best.pt")
         ppo_best = os.path.join(REPO_ROOT, "models", "checkpoints", "PPO", "model_best.pt")
+
+        if mode == "sac_league":
+            league_best = os.path.join(REPO_ROOT, "models", "checkpoints", "SAC_League", "model_best.pt")
+            init_path = "models/checkpoints/SAC_League/model_best.pt" if os.path.exists(league_best) else "models/checkpoints/SAC/model_best.pt"
+            cmd = [
+                self.py_exe, "-u", os.path.join("src", "agents", "SAC", "trainer_league.py"),
+                "--init-from", init_path,
+                "--episodes", eps,
+                "--max-steps", steps,
+                "--actor-lr", lr,
+            ]
+            self._run_subprocess("SAC Self-Play League (PFSP + UTC)", cmd, task_kind="sac_league")
+            return
 
         if mode == "sac_full":
             bc_cmd = [self.py_exe, "-u", os.path.join("src", "agents", "SAC", "train_bc.py"), "--episodes", "90", "--epochs", "40"]
@@ -1063,8 +1082,9 @@ class SumoLauncherApp:
         if self.active_proc is None or self.active_proc.poll() is not None:
             messagebox.showinfo(self.t("info_no_train_title"), self.t("info_no_train_msg"))
             return
-        if self.active_task_kind in ("sac", "ppo"):
-            sub = "SAC" if self.active_task_kind == "sac" else "PPO"
+        if self.active_task_kind in ("sac", "sac_league", "ppo"):
+            sub_map = {"sac": "SAC", "sac_league": "SAC_League", "ppo": "PPO"}
+            sub = sub_map[self.active_task_kind]
             flag_path = os.path.join(REPO_ROOT, "models", "checkpoints", sub, "STOP_TRAIN")
             os.makedirs(os.path.dirname(flag_path), exist_ok=True)
             with open(flag_path, "w", encoding="utf-8") as f:

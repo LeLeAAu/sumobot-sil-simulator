@@ -171,6 +171,7 @@ models/checkpoints/**/replay_buffer*
 models/checkpoints/**/*.npz
 models/checkpoints/**/curriculum_state.json
 models/checkpoints/**/history/
+models/checkpoints/**/league/
 models/checkpoints/**/backups/
 models/checkpoints/**/train_live.*
 models/checkpoints/**/STOP_TRAIN
